@@ -591,8 +591,10 @@ app.post('/api/chat', async (req: Request, res: Response) => {
 
   const candidates = getChatModelCandidates();
   let aborted = false;
-  req.on('close', () => {
-    aborted = true;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      aborted = true;
+    }
   });
 
   let lastErr: unknown;

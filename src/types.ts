@@ -86,3 +86,10 @@ export interface AppState {
   selectedDay: number;
   arenaTimeLimitMinutes: ArenaTimeLimit;
 }
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'model';
+  text: string;
+  createdAt: string;
+}

@@ -402,6 +402,309 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
 });
 
 // ============================================================
+// Gemini AI Child Development Consultation Chat (/api/chat)
+// ============================================================
+
+let cachedChatAi: GoogleGenAI | null = null;
+function getChatAi(): GoogleGenAI {
+  if (!cachedChatAi) {
+    cachedChatAi = new GoogleGenAI({
+      apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+        retryOptions: {
+          attempts: 1,
+        },
+      },
+    });
+  }
+  return cachedChatAi;
+}
+
+const DEFAULT_CHAT_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-flash-latest',
+  'gemini-2.5-flash-lite',
+] as const;
+
+const chatModelCooldownUntil = new Map<string, number>();
+const CHAT_MODEL_COOLDOWN_MS = 5 * 60 * 1000;
+const CHAT_IP_WINDOW_MS = 10 * 60 * 1000;
+const CHAT_IP_MAX_REQUESTS = 35;
+const chatIpBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function getChatModelCandidates(): string[] {
+  const custom = process.env.GEMINI_CHAT_MODEL?.trim();
+  const list = custom
+    ? [custom, ...DEFAULT_CHAT_MODELS.filter((m) => m !== custom)]
+    : [...DEFAULT_CHAT_MODELS];
+  const now = Date.now();
+  const active = list.filter((m) => (chatModelCooldownUntil.get(m) ?? 0) <= now);
+  return active.length > 0 ? active : list;
+}
+
+function markChatModelRateLimited(model: string): void {
+  chatModelCooldownUntil.set(model, Date.now() + CHAT_MODEL_COOLDOWN_MS);
+}
+
+function consumeChatIpQuota(ip: string): boolean {
+  const now = Date.now();
+  const bucket = chatIpBuckets.get(ip);
+  if (!bucket || now > bucket.resetAt) {
+    chatIpBuckets.set(ip, { count: 1, resetAt: now + CHAT_IP_WINDOW_MS });
+    return true;
+  }
+  if (bucket.count >= CHAT_IP_MAX_REQUESTS) {
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
+interface SanitizedChatContext {
+  childName: string;
+  ageGroup: 'batita' | 'prasekolah' | '';
+  completedActivitiesCount: number;
+  checkedMilestonesCount: number;
+  weeklyMinutes: number;
+  streakDays: number;
+}
+
+function sanitizeChatContext(raw: unknown): SanitizedChatContext {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const childName =
+    typeof obj.childName === 'string'
+      ? obj.childName.replace(/[\r\n\t]/g, ' ').trim().slice(0, 60)
+      : '';
+  const ageGroup =
+    obj.ageGroup === 'batita' || obj.ageGroup === 'prasekolah' ? obj.ageGroup : '';
+  const clampCount = (val: unknown, max: number) =>
+    typeof val === 'number' && Number.isFinite(val) && val >= 0
+      ? Math.min(max, Math.floor(val))
+      : 0;
+
+  return {
+    childName,
+    ageGroup,
+    completedActivitiesCount: clampCount(obj.completedActivitiesCount, 10000),
+    checkedMilestonesCount: clampCount(obj.checkedMilestonesCount, 1000),
+    weeklyMinutes: clampCount(obj.weeklyMinutes, 100000),
+    streakDays: clampCount(obj.streakDays, 3650),
+  };
+}
+
+function buildChildDevSystemInstruction(ctx: SanitizedChatContext): string {
+  const ageDescription =
+    ctx.ageGroup === 'batita'
+      ? 'Batita (1–3 tahun)'
+      : ctx.ageGroup === 'prasekolah'
+      ? 'Pra-Sekolah (3–5 tahun)'
+      : 'usia dini (1–5 tahun)';
+
+  const profileLines: string[] = [];
+  if (ctx.childName) profileLines.push(`- Nama panggilan anak: ${ctx.childName}`);
+  profileLines.push(`- Kelompok usia di aplikasi: ${ageDescription}`);
+  if (ctx.completedActivitiesCount > 0 || ctx.checkedMilestonesCount > 0 || ctx.weeklyMinutes > 0) {
+    profileLines.push(
+      `- Progres Kiddo Play saat ini: ${ctx.completedActivitiesCount} aktivitas selesai, ${ctx.checkedMilestonesCount} poin milestone tercapai, ${ctx.weeklyMinutes} menit bermain minggu ini, streak ${ctx.streakDays} hari.`
+    );
+  }
+
+  return [
+    'Kamu adalah Asisten Tumbuh Kembang Anak di aplikasi Kiddo Play.',
+    'Peranmu adalah membantu Ayah & Bunda menjawab pertanyaan seputar perkembangan anak usia dini (1–5 tahun): motorik kasar, motorik halus, bahasa & bicara, kognitif, sosial-emosional, tantrum, rutinitas harian, dan ide stimulasi bermain tanpa layar (selaras dengan pendekatan Montessori, Reggio Emilia, dan EYFS).',
+    '',
+    'Konteks profil anak pengguna:',
+    ...profileLines,
+    '',
+    'Panduan gaya komunikasi & keamanan:',
+    '1. Gunakan bahasa Indonesia yang hangat, empatik, suportif, tidak menghakimi, dan praktis.',
+    '2. Susun jawaban ringkas dan mudah dibaca di layar ponsel: paragraf pendek (1–2 kalimat) atau poin-poin langkah konkret yang bisa langsung dipraktikkan di rumah.',
+    '3. Jangan pernah mendiagnosis kondisi medis atau gangguan tumbuh kembang (misalnya autisme, ADHD, speech delay klinis, gangguan sensori klinis).',
+    '4. Selalu ingat bahwa setiap anak berkembang dengan ritme uniknya sendiri. Jika orang tua menyebut tanda bahaya (red flags) seperti regresi kemampuan, minim kontak mata/respons panggilan, keterlambatan bicara/motorik signifikan, atau keluhan fisik/medis, sarankan dengan tenang agar berkonsultasi langsung ke Dokter Spesialis Anak (DSA) atau psikolog/terapis tumbuh kembang.',
+    '5. Jika pertanyaan berada di luar topik perkembangan anak atau pengasuhan, sampaikan dengan ramah bahwa fokusmu adalah mendampingi tumbuh kembang & stimulasi anak di Kiddo Play, lalu tawarkan bantuan terkait topik anak.',
+    '6. Hindari tabel markdown yang lebar atau format kode. Gunakan teks polos, **tebal** seperlunya, dan daftar poin bernomor/bullet singkat.',
+  ].join('\n');
+}
+
+interface SanitizedChatMessage {
+  role: 'user' | 'model';
+  text: string;
+}
+
+function sanitizeChatMessages(raw: unknown): SanitizedChatMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const cleaned: SanitizedChatMessage[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const role = obj.role === 'model' ? 'model' : obj.role === 'user' ? 'user' : null;
+    const text = typeof obj.text === 'string' ? obj.text.trim() : '';
+    if (!role || !text) continue;
+    cleaned.push({ role, text: text.slice(0, 1500) });
+  }
+  // Keep only the latest 20 messages and ensure conversation starts with a user message
+  const sliced = cleaned.slice(-20);
+  while (sliced.length > 0 && sliced[0].role !== 'user') {
+    sliced.shift();
+  }
+  return sliced;
+}
+
+app.post('/api/chat', async (req: Request, res: Response) => {
+  const clientIp = getClientIp(req);
+  if (!consumeChatIpQuota(clientIp)) {
+    res.status(429).json({
+      code: 'RATE_LIMIT',
+      error: 'Permintaan chat terlalu cepat. Tunggu sebentar lalu coba lagi ya, Ayah & Bunda.',
+    });
+    return;
+  }
+
+  if (!process.env.GEMINI_API_KEY?.trim()) {
+    res.status(503).json({
+      code: 'MISSING_API_KEY',
+      error: 'GEMINI_API_KEY belum dikonfigurasi di server.',
+    });
+    return;
+  }
+
+  const messages = sanitizeChatMessages(req.body?.messages);
+  if (messages.length === 0 || messages[messages.length - 1].role !== 'user') {
+    res.status(400).json({ error: 'Pesan pertanyaan tidak boleh kosong.' });
+    return;
+  }
+
+  const wantsStream = req.body?.stream !== false;
+  const context = sanitizeChatContext(req.body?.context);
+  const systemInstruction = buildChildDevSystemInstruction(context);
+  const contents = messages.map((msg) => ({
+    role: msg.role,
+    parts: [{ text: msg.text }],
+  }));
+
+  const candidates = getChatModelCandidates();
+  let aborted = false;
+  req.on('close', () => {
+    aborted = true;
+  });
+
+  let lastErr: unknown;
+  let sawRateLimit = false;
+
+  for (const model of candidates) {
+    try {
+      if (wantsStream) {
+        const stream = await getChatAi().models.generateContentStream({
+          model,
+          contents,
+          config: {
+            systemInstruction,
+            temperature: 0.7,
+            maxOutputTokens: 900,
+          },
+        });
+
+        let headersFlushed = false;
+        let accumulated = '';
+
+        for await (const chunk of stream) {
+          if (aborted) break;
+          const delta = chunk.text ?? '';
+          if (!delta) continue;
+
+          if (!headersFlushed) {
+            res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-transform');
+            res.setHeader('Connection', 'keep-alive');
+            res.setHeader('X-Chat-Model', model);
+            res.flushHeaders();
+            headersFlushed = true;
+          }
+
+          accumulated += delta;
+          res.write(`data: ${JSON.stringify({ delta })}\n\n`);
+        }
+
+        if (aborted) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+
+        if (!headersFlushed) {
+          throw new Error(`Empty response stream from ${model}`);
+        }
+
+        res.write(`data: ${JSON.stringify({ done: true, model, textLength: accumulated.length })}\n\n`);
+        res.end();
+        return;
+      }
+
+      const response = await getChatAi().models.generateContent({
+        model,
+        contents,
+        config: {
+          systemInstruction,
+          temperature: 0.7,
+          maxOutputTokens: 900,
+        },
+      });
+
+      const reply = response.text?.trim() ?? '';
+      if (!reply) {
+        throw new Error(`Empty chat response from ${model}`);
+      }
+      res.json({ reply, model });
+      return;
+    } catch (err: unknown) {
+      lastErr = err;
+      const status = getStatus(err);
+      console.error(`Gemini chat error (${model}):`, status ?? '', (err as Error)?.message ?? err);
+
+      if (res.headersSent) {
+        if (!res.writableEnded) {
+          res.write(
+            `data: ${JSON.stringify({
+              error: 'Koneksi jawaban terputus. Silakan coba kirim ulang ya.',
+            })}\n\n`
+          );
+          res.end();
+        }
+        return;
+      }
+
+      if (status === 429) {
+        sawRateLimit = true;
+        markChatModelRateLimited(model);
+        continue;
+      }
+
+      // If a model is unavailable/not found (404) or overloaded (503), try the next candidate
+      if (status === 404 || status === 503) {
+        continue;
+      }
+
+      break;
+    }
+  }
+
+  if (sawRateLimit) {
+    res.status(429).json({
+      code: 'RATE_LIMIT',
+      error: 'Kuota chat AI sementara sedang padat. Coba lagi beberapa saat lagi ya.',
+    });
+    return;
+  }
+
+  console.error('Gemini chat failed:', (lastErr as Error)?.message ?? lastErr);
+  res.status(500).json({
+    error: 'Maaf, Asisten AI sedang mengalami kendala. Silakan coba lagi sebentar lagi.',
+  });
+});
+
+// ============================================================
 // Access Control: Unique 6-digit PIN per WhatsApp Number
 // ============================================================
 

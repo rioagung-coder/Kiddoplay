@@ -1,6 +1,8 @@
-import { AppState, ArenaTimeLimit, CurriculumType } from '../types';
+import { AppState, ArenaTimeLimit, ChatMessage, CurriculumType } from '../types';
 
 export const STORAGE_KEY = 'kiddo_play_state_v1';
+export const CHAT_STORAGE_KEY = 'kiddo_play_chat_history_v1';
+const CHAT_HISTORY_MAX = 40;
 export const DEMO_ACCESS_CODE = 'KIDDOPLAY2026';
 export const PRICE_TEXT = 'Rp 99.000';
 export const FREE_DAYS_LIMIT = 3;
@@ -56,6 +58,46 @@ export function saveState(state: AppState): void {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
     // Abaikan jika penyimpanan penuh atau tidak tersedia
+  }
+}
+
+export function loadChatHistory(): ChatMessage[] {
+  try {
+    const raw = localStorage.getItem(CHAT_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is ChatMessage =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          (item.role === 'user' || item.role === 'model') &&
+          typeof item.text === 'string' &&
+          item.text.trim().length > 0 &&
+          typeof item.createdAt === 'string'
+      )
+      .slice(-CHAT_HISTORY_MAX);
+  } catch {
+    return [];
+  }
+}
+
+export function saveChatHistory(messages: ChatMessage[]): void {
+  try {
+    const valid = messages.filter((m) => m.text.trim().length > 0).slice(-CHAT_HISTORY_MAX);
+    localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(valid));
+  } catch {
+    // Abaikan jika penyimpanan penuh atau tidak tersedia
+  }
+}
+
+export function clearChatHistory(): void {
+  try {
+    localStorage.removeItem(CHAT_STORAGE_KEY);
+  } catch {
+    // Abaikan jika penyimpanan tidak tersedia
   }
 }
 

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { PartyPopper } from 'lucide-react';
 import { Activity, AgeGroup, AppState, ArenaTimeLimit, TabId } from './types';
 import {
+  clearChatHistory,
   DEFAULT_STATE,
   getStreakDays,
   getTodayIso,
@@ -23,6 +24,7 @@ import { ChangePinModal, ConfirmLogoutModal } from './components/SecurityModals'
 import { PaywallSheet } from './components/PaywallSheet';
 import { ParentalGateModal } from './components/ParentalGateModal';
 import { AdminPanelView } from './components/AdminPanelView';
+import { ChildDevChatDrawer } from './components/ChildDevChatDrawer';
 
 const PRAISE_MESSAGES = [
   'Keren! Waktu main tanpa layar bertambah.',
@@ -47,6 +49,7 @@ export default function App() {
   const [paywallReason, setPaywallReason] = useState<string | null>(null);
   const [pendingGate, setPendingGate] = useState<PendingGateAction | null>(null);
   const [toastText, setToastText] = useState<string | null>(null);
+  const [chatResetCounter, setChatResetCounter] = useState(0);
   const toastTimerRef = useRef<number | null>(null);
 
   const [secondsRemaining, setSecondsRemaining] = useState<number>(
@@ -237,6 +240,8 @@ export default function App() {
     setIsTimerRunning(false);
     setSecondsRemaining(DEFAULT_STATE.arenaTimeLimitMinutes * 60);
     setState(DEFAULT_STATE);
+    clearChatHistory();
+    setChatResetCounter((prev) => prev + 1);
     setShowResetModal(false);
     setActiveTab('today');
   };
@@ -388,6 +393,15 @@ export default function App() {
             </main>
 
             <BottomNav activeTab={activeTab} onSelectTab={handleSelectTab} />
+
+            <ChildDevChatDrawer
+              profile={state.profile}
+              completedActivitiesCount={state.completedActivities.length}
+              checkedMilestonesCount={state.checkedMilestoneIds.length}
+              weeklyMinutes={weeklyMinutes}
+              streakDays={streakDays}
+              resetCounter={chatResetCounter}
+            />
           </>
         )}
 

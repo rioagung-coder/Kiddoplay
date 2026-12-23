@@ -55,14 +55,21 @@ function createMessageId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function renderInlineBold(text: string): ReactNode[] {
-  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+function renderInlineFormatting(text: string): ReactNode[] {
+  const parts = text.split(/(\*\*[^*]+\*\*|\*[^*\n]+\*)/g);
   return parts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
         <strong key={idx} className="font-semibold text-[#1D3944]">
           {part.slice(2, -2)}
         </strong>
+      );
+    }
+    if (part.startsWith('*') && part.endsWith('*') && part.length > 2) {
+      return (
+        <em key={idx} className="italic text-[#3A5A67]">
+          {part.slice(1, -1)}
+        </em>
       );
     }
     return <span key={idx}>{part}</span>;
@@ -87,7 +94,7 @@ function renderFormattedReply(text: string): ReactNode {
       >
         {listItems.map((item, idx) => (
           <li key={idx} className="leading-relaxed">
-            {renderInlineBold(item.content)}
+            {renderInlineFormatting(item.content)}
           </li>
         ))}
       </Tag>
@@ -99,6 +106,12 @@ function renderFormattedReply(text: string): ReactNode {
     const line = rawLine.trim();
     if (!line) {
       flushList(`empty-${idx}`);
+      return;
+    }
+
+    if (/^[-*_]{3,}$/.test(line)) {
+      flushList(`hr-${idx}`);
+      blocks.push(<hr key={`hr-${idx}`} className="my-2.5 border-[#EAE2D3]" />);
       return;
     }
 
@@ -130,7 +143,7 @@ function renderFormattedReply(text: string): ReactNode {
           isHeading ? 'font-bold text-[#264653] mt-2 first:mt-0' : 'mt-1.5 first:mt-0'
         }`}
       >
-        {renderInlineBold(cleanedHeading)}
+        {renderInlineFormatting(cleanedHeading)}
       </p>
     );
   });

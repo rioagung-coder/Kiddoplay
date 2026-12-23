@@ -8,6 +8,7 @@ const __dirname = path.dirname(__filename);
 
 export type BuyerSource = 'meta_ads' | 'instagram_organic' | 'manual' | 'webhook';
 export type BuyerStatus = 'active' | 'blocked';
+export type StorageMode = 'supabase' | 'local_file';
 
 export interface BuyerRecord {
   whatsapp: string;
@@ -26,12 +27,35 @@ export interface BuyerRecord {
 
 export type PublicBuyerRecord = Omit<BuyerRecord, 'pinSalt' | 'pinHash'>;
 
+export interface StorageInfo {
+  mode: StorageMode;
+  persistent: boolean;
+  label: string;
+  table?: string;
+}
+
+interface SupabaseBuyerRow {
+  whatsapp: string;
+  name: string | null;
+  source: string;
+  status: string;
+  pin_salt: string;
+  pin_hash: string;
+  note: string | null;
+  is_pin_custom_changed: boolean | null;
+  created_at: string;
+  updated_at: string;
+  last_login_at: string | null;
+  login_count: number | null;
+}
+
 interface RegistryFileData {
   version: 1;
   buyers: Record<string, BuyerRecord>;
 }
 
 const DEFAULT_REGISTRY_PATH = path.resolve(__dirname, '..', 'data', 'access-registry.json');
+const DEFAULT_SUPABASE_TABLE = 'kiddoplay_buyers';
 const DEFAULT_ADMIN_DEMO_WA = '6281225562268';
 const DEFAULT_DEMO_PINS = ['202601', '123456'];
 
@@ -42,10 +66,290 @@ export const ALLOWED_SOURCES = new Set<BuyerSource>([
   'webhook',
 ]);
 
+// ============================================================
+// Supabase Configuration (server-only, zero extra dependencies)
+// ============================================================
+
+function getSupabaseConfig(): {
+  url: string;
+  secretKey: string;
+  table: string;
+} | null {
+  const url = (process.env.SUPABASE_URL?.trim() || '').replace(/\/+$/, '');
+  const secretKey =
+    process.env.SUPABASE_SECRET_KEY?.trim() ||
+    process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() ||
+    '';
+  if (!url || !secretKey) {
+    return null;
+  }
+  const rawTable = process.env.SUPABASE_BUYERS_TABLE?.trim() || DEFAULT_SUPABASE_TABLE;
+  const table = /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rawTable) ? rawTable : DEFAULT_SUPABASE_TABLE;
+  return { url, secretKey, table };
+}
+
+export function getStorageInfo(): StorageInfo {
+  const supa = getSupabaseConfig();
+  if (supa) {
+    return {
+      mode: 'supabase',
+      persistent: true,
+      label: 'Supabase PostgreSQL (Permanen)',
+      table: supa.table,
+    };
+  }
+  return {
+    mode: 'local_file',
+    persistent: false,
+    label: 'File Lokal JSON (Sementara)',
+  };
+}
+
+function buildSupabaseHeaders(secretKey: string, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: secretKey,
+    'Content-Type': 'application/json',
+    ...extra,
+  };
+  // Legacy service_role keys are JWTs (start with "eyJ") and should be sent in Authorization too.
+  // New opaque sb_secret_... keys must only be sent in the apikey header.
+  if (secretKey.startsWith('eyJ')) {
+    headers.Authorization = `Bearer ${secretKey}`;
+  }
+  return headers;
+}
+
+class SupabaseHttpError extends Error {
+  status: number;
+  body: string;
+  code?: string;
+
+  constructor(status: number, body: string, code?: string) {
+    super(`Supabase HTTP ${status}: ${body}`);
+    this.status = status;
+    this.body = body;
+    this.code = code;
+  }
+}
+
+async function supabaseFetch<T>(
+  queryPath: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    prefer?: string;
+  } = {}
+): Promise<T> {
+  const cfg = getSupabaseConfig();
+  if (!cfg) {
+    throw new Error('Supabase environment variables are not configured.');
+  }
+
+  const endpoint = `${cfg.url}/rest/v1/${cfg.table}${queryPath}`;
+  const headers = buildSupabaseHeaders(
+    cfg.secretKey,
+    options.prefer ? { Prefer: options.prefer } : undefined
+  );
+
+  const res = await fetch(endpoint, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    let pgCode: string | undefined;
+    try {
+      const parsed = JSON.parse(text) as { code?: string };
+      pgCode = parsed?.code;
+    } catch {
+      // Ignore non-JSON error body
+    }
+    throw new SupabaseHttpError(res.status, text, pgCode);
+  }
+
+  if (!text) return undefined as T;
+  return JSON.parse(text) as T;
+}
+
+function mapRowToBuyer(row: SupabaseBuyerRow): BuyerRecord {
+  return {
+    whatsapp: row.whatsapp,
+    name: row.name ?? '',
+    source: sanitizeSource(row.source, 'manual'),
+    status: row.status === 'blocked' ? 'blocked' : 'active',
+    pinSalt: row.pin_salt,
+    pinHash: row.pin_hash,
+    note: row.note ?? '',
+    isPinCustomChanged: Boolean(row.is_pin_custom_changed),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastLoginAt: row.last_login_at ?? null,
+    loginCount: typeof row.login_count === 'number' ? row.login_count : 0,
+  };
+}
+
+function mapBuyerToRow(record: BuyerRecord): SupabaseBuyerRow {
+  return {
+    whatsapp: record.whatsapp,
+    name: record.name,
+    source: record.source,
+    status: record.status,
+    pin_salt: record.pinSalt,
+    pin_hash: record.pinHash,
+    note: record.note,
+    is_pin_custom_changed: record.isPinCustomChanged,
+    created_at: record.createdAt,
+    updated_at: record.updatedAt,
+    last_login_at: record.lastLoginAt,
+    login_count: record.loginCount,
+  };
+}
+
+// ============================================================
+// Local JSON Fallback (dev / testing when Supabase is unset)
+// ============================================================
+
 export function getRegistryPath(): string {
   const custom = process.env.ACCESS_REGISTRY_PATH?.trim();
   return custom ? path.resolve(custom) : DEFAULT_REGISTRY_PATH;
 }
+
+function readLocalRegistry(): RegistryFileData {
+  const filePath = getRegistryPath();
+  if (!fs.existsSync(filePath)) {
+    return { version: 1, buyers: {} };
+  }
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<RegistryFileData>;
+    if (!parsed || typeof parsed !== 'object' || !parsed.buyers || typeof parsed.buyers !== 'object') {
+      return { version: 1, buyers: {} };
+    }
+    return { version: 1, buyers: parsed.buyers as Record<string, BuyerRecord> };
+  } catch (err) {
+    console.error('Failed to read access registry:', (err as Error)?.message ?? err);
+    return { version: 1, buyers: {} };
+  }
+}
+
+function writeLocalRegistry(data: RegistryFileData): void {
+  const filePath = getRegistryPath();
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tempPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tempPath, filePath);
+}
+
+// Unified storage primitives
+async function getBuyerByWa(whatsapp: string): Promise<BuyerRecord | null> {
+  if (getSupabaseConfig()) {
+    const rows = await supabaseFetch<SupabaseBuyerRow[]>(
+      `?whatsapp=eq.${encodeURIComponent(whatsapp)}&select=*&limit=1`
+    );
+    return rows.length > 0 ? mapRowToBuyer(rows[0]) : null;
+  }
+  const data = readLocalRegistry();
+  return data.buyers[whatsapp] ?? null;
+}
+
+async function getAllBuyers(): Promise<BuyerRecord[]> {
+  if (getSupabaseConfig()) {
+    const rows = await supabaseFetch<SupabaseBuyerRow[]>(
+      '?select=*&order=created_at.desc'
+    );
+    return rows.map(mapRowToBuyer);
+  }
+  const data = readLocalRegistry();
+  return Object.values(data.buyers).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+async function insertBuyerRecord(record: BuyerRecord): Promise<{ ok: boolean; duplicate?: boolean }> {
+  if (getSupabaseConfig()) {
+    try {
+      await supabaseFetch<SupabaseBuyerRow[]>('', {
+        method: 'POST',
+        body: mapBuyerToRow(record),
+        prefer: 'return=minimal',
+      });
+      return { ok: true };
+    } catch (err) {
+      if (err instanceof SupabaseHttpError && (err.status === 409 || err.code === '23505')) {
+        return { ok: false, duplicate: true };
+      }
+      throw err;
+    }
+  }
+  const data = readLocalRegistry();
+  if (data.buyers[record.whatsapp]) {
+    return { ok: false, duplicate: true };
+  }
+  data.buyers[record.whatsapp] = record;
+  writeLocalRegistry(data);
+  return { ok: true };
+}
+
+async function patchBuyerRecord(
+  whatsapp: string,
+  patch: Partial<BuyerRecord>
+): Promise<BuyerRecord | null> {
+  if (getSupabaseConfig()) {
+    const body: Record<string, unknown> = {};
+    if (patch.name !== undefined) body.name = patch.name;
+    if (patch.source !== undefined) body.source = patch.source;
+    if (patch.status !== undefined) body.status = patch.status;
+    if (patch.pinSalt !== undefined) body.pin_salt = patch.pinSalt;
+    if (patch.pinHash !== undefined) body.pin_hash = patch.pinHash;
+    if (patch.note !== undefined) body.note = patch.note;
+    if (patch.isPinCustomChanged !== undefined) body.is_pin_custom_changed = patch.isPinCustomChanged;
+    if (patch.updatedAt !== undefined) body.updated_at = patch.updatedAt;
+    if (patch.lastLoginAt !== undefined) body.last_login_at = patch.lastLoginAt;
+    if (patch.loginCount !== undefined) body.login_count = patch.loginCount;
+
+    const rows = await supabaseFetch<SupabaseBuyerRow[]>(
+      `?whatsapp=eq.${encodeURIComponent(whatsapp)}&select=*`,
+      {
+        method: 'PATCH',
+        body,
+        prefer: 'return=representation',
+      }
+    );
+    return rows.length > 0 ? mapRowToBuyer(rows[0]) : null;
+  }
+
+  const data = readLocalRegistry();
+  const existing = data.buyers[whatsapp];
+  if (!existing) return null;
+  const updated: BuyerRecord = { ...existing, ...patch };
+  data.buyers[whatsapp] = updated;
+  writeLocalRegistry(data);
+  return updated;
+}
+
+async function removeBuyerRecord(whatsapp: string): Promise<boolean> {
+  if (getSupabaseConfig()) {
+    const rows = await supabaseFetch<SupabaseBuyerRow[]>(
+      `?whatsapp=eq.${encodeURIComponent(whatsapp)}&select=whatsapp`,
+      {
+        method: 'DELETE',
+        prefer: 'return=representation',
+      }
+    );
+    return rows.length > 0;
+  }
+
+  const data = readLocalRegistry();
+  if (!data.buyers[whatsapp]) return false;
+  delete data.buyers[whatsapp];
+  writeLocalRegistry(data);
+  return true;
+}
+
+// ============================================================
+// Normalization, Hashing, and Message Formatting Helpers
+// ============================================================
 
 export function normalizeWhatsapp(raw: string): string {
   const digits = String(raw ?? '').replace(/\D/g, '');
@@ -189,32 +493,9 @@ export function buildWhatsappMessage(options: {
   return { waMessage, waLink };
 }
 
-function readRegistry(): RegistryFileData {
-  const filePath = getRegistryPath();
-  if (!fs.existsSync(filePath)) {
-    return { version: 1, buyers: {} };
-  }
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<RegistryFileData>;
-    if (!parsed || typeof parsed !== 'object' || !parsed.buyers || typeof parsed.buyers !== 'object') {
-      return { version: 1, buyers: {} };
-    }
-    return { version: 1, buyers: parsed.buyers as Record<string, BuyerRecord> };
-  } catch (err) {
-    console.error('Failed to read access registry:', (err as Error)?.message ?? err);
-    return { version: 1, buyers: {} };
-  }
-}
-
-function writeRegistry(data: RegistryFileData): void {
-  const filePath = getRegistryPath();
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tempPath = `${filePath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(tempPath, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tempPath, filePath);
-}
+// ============================================================
+// Public Business Operations (async, works on Supabase & Local)
+// ============================================================
 
 export interface LoginVerificationResult {
   ok: boolean;
@@ -226,7 +507,10 @@ export interface LoginVerificationResult {
   buyerName?: string;
 }
 
-export function verifyBuyerLogin(rawWhatsapp: string, rawPin: string): LoginVerificationResult {
+export async function verifyBuyerLogin(
+  rawWhatsapp: string,
+  rawPin: string
+): Promise<LoginVerificationResult> {
   const whatsapp = normalizeWhatsapp(rawWhatsapp);
   const pin = sanitizePin(rawPin);
 
@@ -247,8 +531,7 @@ export function verifyBuyerLogin(rawWhatsapp: string, rawPin: string): LoginVeri
     };
   }
 
-  const data = readRegistry();
-  const existing = data.buyers[whatsapp];
+  const existing = await getBuyerByWa(whatsapp);
 
   if (existing) {
     if (existing.status === 'blocked') {
@@ -262,11 +545,11 @@ export function verifyBuyerLogin(rawWhatsapp: string, rawPin: string): LoginVeri
     const matches = verifyPinDigest(pin, existing.pinSalt, existing.pinHash);
     if (matches) {
       const now = new Date().toISOString();
-      existing.lastLoginAt = now;
-      existing.loginCount = (existing.loginCount || 0) + 1;
-      existing.updatedAt = now;
-      data.buyers[whatsapp] = existing;
-      writeRegistry(data);
+      await patchBuyerRecord(whatsapp, {
+        lastLoginAt: now,
+        loginCount: (existing.loginCount || 0) + 1,
+        updatedAt: now,
+      });
       return {
         ok: true,
         status: 200,
@@ -307,11 +590,11 @@ export function verifyBuyerLogin(rawWhatsapp: string, rawPin: string): LoginVeri
   };
 }
 
-export function changeBuyerPin(
+export async function changeBuyerPin(
   rawWhatsapp: string,
   rawOldPin: string,
   rawNewPin: string
-): { ok: boolean; status: number; error?: string; isDemoAdmin?: boolean } {
+): Promise<{ ok: boolean; status: number; error?: string; isDemoAdmin?: boolean }> {
   const whatsapp = normalizeWhatsapp(rawWhatsapp);
   const oldPin = sanitizePin(rawOldPin);
   const newPin = sanitizePin(rawNewPin);
@@ -323,8 +606,7 @@ export function changeBuyerPin(
     return { ok: false, status: 400, error: 'PIN lama dan PIN baru harus 6 digit angka.' };
   }
 
-  const data = readRegistry();
-  const existing = data.buyers[whatsapp];
+  const existing = await getBuyerByWa(whatsapp);
 
   if (!existing) {
     if (whatsapp === getAdminDemoWhatsapp() && getDemoPins().includes(oldPin)) {
@@ -348,17 +630,18 @@ export function changeBuyerPin(
   }
 
   const digest = createPinDigest(newPin);
-  existing.pinSalt = digest.pinSalt;
-  existing.pinHash = digest.pinHash;
-  existing.isPinCustomChanged = true;
-  existing.updatedAt = new Date().toISOString();
-  data.buyers[whatsapp] = existing;
-  writeRegistry(data);
+  await patchBuyerRecord(whatsapp, {
+    pinSalt: digest.pinSalt,
+    pinHash: digest.pinHash,
+    isPinCustomChanged: true,
+    updatedAt: new Date().toISOString(),
+  });
 
   return { ok: true, status: 200 };
 }
 
 export interface BuyersListResult {
+  storage: StorageInfo;
   stats: {
     total: number;
     active: number;
@@ -369,13 +652,12 @@ export interface BuyersListResult {
   buyers: PublicBuyerRecord[];
 }
 
-export function listBuyers(filters?: {
+export async function listBuyers(filters?: {
   q?: string;
   source?: string;
   status?: string;
-}): BuyersListResult {
-  const data = readRegistry();
-  const all = Object.values(data.buyers).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}): Promise<BuyersListResult> {
+  const all = await getAllBuyers();
 
   const bySource: Record<BuyerSource, number> = {
     meta_ads: 0,
@@ -396,9 +678,10 @@ export function listBuyers(filters?: {
 
   const q = (filters?.q || '').trim().toLowerCase();
   const normalizedQ = normalizeWhatsapp(q);
-  const sourceFilter = filters?.source && ALLOWED_SOURCES.has(filters.source as BuyerSource)
-    ? (filters.source as BuyerSource)
-    : '';
+  const sourceFilter =
+    filters?.source && ALLOWED_SOURCES.has(filters.source as BuyerSource)
+      ? (filters.source as BuyerSource)
+      : '';
   const statusFilter =
     filters?.status === 'active' || filters?.status === 'blocked' ? filters.status : '';
 
@@ -419,6 +702,7 @@ export function listBuyers(filters?: {
   });
 
   return {
+    storage: getStorageInfo(),
     stats: {
       total: all.length,
       active,
@@ -439,7 +723,7 @@ export interface UpsertBuyerInput {
   appUrl?: string;
 }
 
-export function createBuyer(input: UpsertBuyerInput): {
+export async function createBuyer(input: UpsertBuyerInput): Promise<{
   ok: boolean;
   status: number;
   error?: string;
@@ -447,22 +731,13 @@ export function createBuyer(input: UpsertBuyerInput): {
   generatedPin?: string;
   waMessage?: string;
   waLink?: string;
-} {
+}> {
   const whatsapp = normalizeWhatsapp(input.whatsapp);
   if (!isValidWhatsapp(whatsapp)) {
     return {
       ok: false,
       status: 400,
       error: 'Nomor WhatsApp tidak valid (minimal 10 digit angka, mis. 0812xxxxxxxx).',
-    };
-  }
-
-  const data = readRegistry();
-  if (data.buyers[whatsapp]) {
-    return {
-      ok: false,
-      status: 409,
-      error: `Nomor ${formatWhatsappLocal(whatsapp)} sudah terdaftar. Gunakan tombol Reset PIN jika ingin membuat PIN baru.`,
     };
   }
 
@@ -494,8 +769,14 @@ export function createBuyer(input: UpsertBuyerInput): {
     loginCount: 0,
   };
 
-  data.buyers[whatsapp] = record;
-  writeRegistry(data);
+  const inserted = await insertBuyerRecord(record);
+  if (!inserted.ok && inserted.duplicate) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Nomor ${formatWhatsappLocal(whatsapp)} sudah terdaftar. Gunakan tombol Reset PIN jika ingin membuat PIN baru.`,
+    };
+  }
 
   const { waMessage, waLink } = buildWhatsappMessage({
     whatsapp,
@@ -514,10 +795,10 @@ export function createBuyer(input: UpsertBuyerInput): {
   };
 }
 
-export function resetBuyerPin(
+export async function resetBuyerPin(
   rawWhatsapp: string,
   options?: { customPin?: string; appUrl?: string }
-): {
+): Promise<{
   ok: boolean;
   status: number;
   error?: string;
@@ -525,14 +806,8 @@ export function resetBuyerPin(
   generatedPin?: string;
   waMessage?: string;
   waLink?: string;
-} {
+}> {
   const whatsapp = normalizeWhatsapp(rawWhatsapp);
-  const data = readRegistry();
-  const existing = data.buyers[whatsapp];
-  if (!existing) {
-    return { ok: false, status: 404, error: 'Pembeli tidak ditemukan.' };
-  }
-
   const customPinDigits = sanitizePin(options?.customPin);
   if (options?.customPin && customPinDigits.length !== 6) {
     return { ok: false, status: 400, error: 'PIN baru harus tepat 6 digit angka.' };
@@ -540,31 +815,35 @@ export function resetBuyerPin(
 
   const generatedPin = customPinDigits || generateUniquePin();
   const digest = createPinDigest(generatedPin);
-  existing.pinSalt = digest.pinSalt;
-  existing.pinHash = digest.pinHash;
-  existing.isPinCustomChanged = false;
-  existing.updatedAt = new Date().toISOString();
-  data.buyers[whatsapp] = existing;
-  writeRegistry(data);
+  const updated = await patchBuyerRecord(whatsapp, {
+    pinSalt: digest.pinSalt,
+    pinHash: digest.pinHash,
+    isPinCustomChanged: false,
+    updatedAt: new Date().toISOString(),
+  });
+
+  if (!updated) {
+    return { ok: false, status: 404, error: 'Pembeli tidak ditemukan.' };
+  }
 
   const { waMessage, waLink } = buildWhatsappMessage({
     whatsapp,
     pin: generatedPin,
-    name: existing.name,
+    name: updated.name,
     appUrl: options?.appUrl,
   });
 
   return {
     ok: true,
     status: 200,
-    buyer: toPublicBuyer(existing),
+    buyer: toPublicBuyer(updated),
     generatedPin,
     waMessage,
     waLink,
   };
 }
 
-export function updateBuyer(
+export async function updateBuyer(
   rawWhatsapp: string,
   patch: {
     name?: unknown;
@@ -572,41 +851,41 @@ export function updateBuyer(
     status?: unknown;
     note?: unknown;
   }
-): { ok: boolean; status: number; error?: string; buyer?: PublicBuyerRecord } {
+): Promise<{ ok: boolean; status: number; error?: string; buyer?: PublicBuyerRecord }> {
   const whatsapp = normalizeWhatsapp(rawWhatsapp);
-  const data = readRegistry();
-  const existing = data.buyers[whatsapp];
-  if (!existing) {
-    return { ok: false, status: 404, error: 'Pembeli tidak ditemukan.' };
-  }
+  const cleanPatch: Partial<BuyerRecord> = {
+    updatedAt: new Date().toISOString(),
+  };
 
   if (typeof patch.name === 'string') {
-    existing.name = patch.name.trim().slice(0, 80);
+    cleanPatch.name = patch.name.trim().slice(0, 80);
   }
   if (typeof patch.source === 'string' && ALLOWED_SOURCES.has(patch.source as BuyerSource)) {
-    existing.source = patch.source as BuyerSource;
+    cleanPatch.source = patch.source as BuyerSource;
   }
   if (patch.status === 'active' || patch.status === 'blocked') {
-    existing.status = patch.status;
+    cleanPatch.status = patch.status;
   }
   if (typeof patch.note === 'string') {
-    existing.note = patch.note.trim().slice(0, 240);
+    cleanPatch.note = patch.note.trim().slice(0, 240);
   }
-  existing.updatedAt = new Date().toISOString();
-  data.buyers[whatsapp] = existing;
-  writeRegistry(data);
 
-  return { ok: true, status: 200, buyer: toPublicBuyer(existing) };
-}
-
-export function deleteBuyer(rawWhatsapp: string): { ok: boolean; status: number; error?: string } {
-  const whatsapp = normalizeWhatsapp(rawWhatsapp);
-  const data = readRegistry();
-  if (!data.buyers[whatsapp]) {
+  const updated = await patchBuyerRecord(whatsapp, cleanPatch);
+  if (!updated) {
     return { ok: false, status: 404, error: 'Pembeli tidak ditemukan.' };
   }
-  delete data.buyers[whatsapp];
-  writeRegistry(data);
+
+  return { ok: true, status: 200, buyer: toPublicBuyer(updated) };
+}
+
+export async function deleteBuyer(
+  rawWhatsapp: string
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const whatsapp = normalizeWhatsapp(rawWhatsapp);
+  const removed = await removeBuyerRecord(whatsapp);
+  if (!removed) {
+    return { ok: false, status: 404, error: 'Pembeli tidak ditemukan.' };
+  }
   return { ok: true, status: 200 };
 }
 
@@ -617,8 +896,8 @@ function csvCell(value: string | number | null | undefined): string {
   return `"${safe.replace(/"/g, '""')}"`;
 }
 
-export function exportBuyersCsv(): string {
-  const { buyers } = listBuyers();
+export async function exportBuyersCsv(): Promise<string> {
+  const { buyers } = await listBuyers();
   const header = [
     'whatsapp_canonical',
     'whatsapp_local',

@@ -9,6 +9,7 @@ import {
   createBuyer,
   deleteBuyer,
   exportBuyersCsv,
+  getStorageInfo,
   listBuyers,
   normalizeWhatsapp,
   resetBuyerPin,
@@ -462,8 +463,15 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
+function handleStorageError(res: Response, label: string, err: unknown): void {
+  console.error(`${label}:`, (err as Error)?.message ?? err);
+  res.status(502).json({
+    error: 'Gagal terhubung ke database akses pembeli. Periksa konfigurasi Supabase di server.',
+  });
+}
+
 // Public buyer login (validates unique PIN bound to normalized WhatsApp number)
-app.post('/api/auth/login', (req: Request, res: Response) => {
+app.post('/api/auth/login', async (req: Request, res: Response) => {
   const rawWhatsapp = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '';
   const rawPin = typeof req.body?.pin === 'string' ? req.body.pin : String(req.body?.pin ?? '');
   const bucketKey = `buyer:${getClientIp(req)}:${normalizeWhatsapp(rawWhatsapp) || 'empty'}`;
@@ -476,36 +484,44 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     return;
   }
 
-  const result = verifyBuyerLogin(rawWhatsapp, rawPin);
-  if (!result.ok) {
-    if (result.code === 'WRONG_PIN' || result.code === 'NOT_REGISTERED') {
-      recordFailedAttempt(bucketKey);
+  try {
+    const result = await verifyBuyerLogin(rawWhatsapp, rawPin);
+    if (!result.ok) {
+      if (result.code === 'WRONG_PIN' || result.code === 'NOT_REGISTERED') {
+        recordFailedAttempt(bucketKey);
+      }
+      res.status(result.status).json({ code: result.code, error: result.error });
+      return;
     }
-    res.status(result.status).json({ code: result.code, error: result.error });
-    return;
-  }
 
-  clearFailedAttempts(bucketKey);
-  res.json({
-    ok: true,
-    whatsapp: result.whatsapp,
-    isDemoAdmin: Boolean(result.isDemoAdmin),
-    buyerName: result.buyerName ?? '',
-  });
+    clearFailedAttempts(bucketKey);
+    res.json({
+      ok: true,
+      whatsapp: result.whatsapp,
+      isDemoAdmin: Boolean(result.isDemoAdmin),
+      buyerName: result.buyerName ?? '',
+    });
+  } catch (err) {
+    handleStorageError(res, 'Buyer login storage error', err);
+  }
 });
 
 // Public PIN change for registered buyers (syncs to server registry)
-app.post('/api/auth/change-pin', (req: Request, res: Response) => {
+app.post('/api/auth/change-pin', async (req: Request, res: Response) => {
   const rawWhatsapp = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '';
   const rawOldPin = typeof req.body?.oldPin === 'string' ? req.body.oldPin : '';
   const rawNewPin = typeof req.body?.newPin === 'string' ? req.body.newPin : '';
 
-  const result = changeBuyerPin(rawWhatsapp, rawOldPin, rawNewPin);
-  if (!result.ok) {
-    res.status(result.status).json({ error: result.error, isDemoAdmin: Boolean(result.isDemoAdmin) });
-    return;
+  try {
+    const result = await changeBuyerPin(rawWhatsapp, rawOldPin, rawNewPin);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, isDemoAdmin: Boolean(result.isDemoAdmin) });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    handleStorageError(res, 'Change PIN storage error', err);
   }
-  res.json({ ok: true });
 });
 
 // Admin authentication
@@ -543,6 +559,7 @@ app.post('/api/admin/login', (req: Request, res: Response) => {
     token,
     expiresAt: new Date(expiresAt).toISOString(),
     usingDefaultPassword: secret.usingDefault,
+    storage: getStorageInfo(),
   });
 });
 
@@ -553,50 +570,62 @@ app.post('/api/admin/logout', (req: Request, res: Response) => {
 });
 
 // Admin buyer management APIs
-app.get('/api/admin/buyers', requireAdmin, (req: Request, res: Response) => {
+app.get('/api/admin/buyers', requireAdmin, async (req: Request, res: Response) => {
   const q = typeof req.query.q === 'string' ? req.query.q : undefined;
   const source = typeof req.query.source === 'string' ? req.query.source : undefined;
   const status = typeof req.query.status === 'string' ? req.query.status : undefined;
-  res.json(listBuyers({ q, source, status }));
+  try {
+    res.json(await listBuyers({ q, source, status }));
+  } catch (err) {
+    handleStorageError(res, 'List buyers error', err);
+  }
 });
 
-app.get('/api/admin/buyers/export.csv', requireAdmin, (_req: Request, res: Response) => {
-  const csv = exportBuyersCsv();
-  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-  res.setHeader('Content-Disposition', 'attachment; filename="kiddoplay-buyers.csv"');
-  res.send(csv);
+app.get('/api/admin/buyers/export.csv', requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const csv = await exportBuyersCsv();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="kiddoplay-buyers.csv"');
+    res.send(csv);
+  } catch (err) {
+    handleStorageError(res, 'Export CSV error', err);
+  }
 });
 
-app.post('/api/admin/buyers', requireAdmin, (req: Request, res: Response) => {
+app.post('/api/admin/buyers', requireAdmin, async (req: Request, res: Response) => {
   const appUrl =
     typeof req.body?.appUrl === 'string' && req.body.appUrl.trim()
       ? req.body.appUrl.trim()
       : getPublicAppUrl(req);
 
-  const result = createBuyer({
-    whatsapp: typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '',
-    name: typeof req.body?.name === 'string' ? req.body.name : '',
-    source: sanitizeSource(req.body?.source, 'meta_ads'),
-    customPin: typeof req.body?.customPin === 'string' ? req.body.customPin : undefined,
-    note: typeof req.body?.note === 'string' ? req.body.note : '',
-    appUrl,
-  });
+  try {
+    const result = await createBuyer({
+      whatsapp: typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '',
+      name: typeof req.body?.name === 'string' ? req.body.name : '',
+      source: sanitizeSource(req.body?.source, 'meta_ads'),
+      customPin: typeof req.body?.customPin === 'string' ? req.body.customPin : undefined,
+      note: typeof req.body?.note === 'string' ? req.body.note : '',
+      appUrl,
+    });
 
-  if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
-    return;
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    res.status(201).json({
+      ok: true,
+      buyer: result.buyer,
+      generatedPin: result.generatedPin,
+      waMessage: result.waMessage,
+      waLink: result.waLink,
+    });
+  } catch (err) {
+    handleStorageError(res, 'Create buyer error', err);
   }
-
-  res.status(201).json({
-    ok: true,
-    buyer: result.buyer,
-    generatedPin: result.generatedPin,
-    waMessage: result.waMessage,
-    waLink: result.waLink,
-  });
 });
 
-app.post('/api/admin/buyers/bulk', requireAdmin, (req: Request, res: Response) => {
+app.post('/api/admin/buyers/bulk', requireAdmin, async (req: Request, res: Response) => {
   const rawLines = typeof req.body?.lines === 'string' ? req.body.lines : '';
   const defaultSource = sanitizeSource(req.body?.source, 'meta_ads');
   const appUrl =
@@ -628,83 +657,99 @@ app.post('/api/admin/buyers/bulk', requireAdmin, (req: Request, res: Response) =
   }> = [];
   const failed: Array<{ line: string; error: string }> = [];
 
-  for (const line of lines) {
-    // Support formats: "0812xxx", "0812xxx, Nama Ibu", "0812xxx | Nama Ibu | meta_ads"
-    const parts = line.split(/[|,;\t]/).map((p: string) => p.trim());
-    const whatsapp = parts[0] || '';
-    const name = parts[1] || '';
-    const source = parts[2] ? sanitizeSource(parts[2], defaultSource) : defaultSource;
+  try {
+    for (const line of lines) {
+      // Support formats: "0812xxx", "0812xxx, Nama Ibu", "0812xxx | Nama Ibu | meta_ads"
+      const parts = line.split(/[|,;\t]/).map((p: string) => p.trim());
+      const whatsapp = parts[0] || '';
+      const name = parts[1] || '';
+      const source = parts[2] ? sanitizeSource(parts[2], defaultSource) : defaultSource;
 
-    const result = createBuyer({ whatsapp, name, source, appUrl });
-    if (result.ok && result.buyer && result.generatedPin && result.waMessage && result.waLink) {
-      created.push({
-        whatsapp: result.buyer.whatsapp,
-        name: result.buyer.name,
-        source: result.buyer.source,
-        generatedPin: result.generatedPin,
-        waMessage: result.waMessage,
-        waLink: result.waLink,
-      });
-    } else {
-      failed.push({ line, error: result.error || 'Gagal menambahkan nomor.' });
+      const result = await createBuyer({ whatsapp, name, source, appUrl });
+      if (result.ok && result.buyer && result.generatedPin && result.waMessage && result.waLink) {
+        created.push({
+          whatsapp: result.buyer.whatsapp,
+          name: result.buyer.name,
+          source: result.buyer.source,
+          generatedPin: result.generatedPin,
+          waMessage: result.waMessage,
+          waLink: result.waLink,
+        });
+      } else {
+        failed.push({ line, error: result.error || 'Gagal menambahkan nomor.' });
+      }
     }
-  }
 
-  res.json({ ok: true, created, failed });
+    res.json({ ok: true, created, failed });
+  } catch (err) {
+    handleStorageError(res, 'Bulk create buyers error', err);
+  }
 });
 
-app.post('/api/admin/buyers/:whatsapp/reset-pin', requireAdmin, (req: Request, res: Response) => {
+app.post('/api/admin/buyers/:whatsapp/reset-pin', requireAdmin, async (req: Request, res: Response) => {
   const appUrl =
     typeof req.body?.appUrl === 'string' && req.body.appUrl.trim()
       ? req.body.appUrl.trim()
       : getPublicAppUrl(req);
 
-  const result = resetBuyerPin(req.params.whatsapp, {
-    customPin: typeof req.body?.customPin === 'string' ? req.body.customPin : undefined,
-    appUrl,
-  });
+  try {
+    const result = await resetBuyerPin(req.params.whatsapp, {
+      customPin: typeof req.body?.customPin === 'string' ? req.body.customPin : undefined,
+      appUrl,
+    });
 
-  if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
-    return;
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      buyer: result.buyer,
+      generatedPin: result.generatedPin,
+      waMessage: result.waMessage,
+      waLink: result.waLink,
+    });
+  } catch (err) {
+    handleStorageError(res, 'Reset buyer PIN error', err);
   }
-
-  res.json({
-    ok: true,
-    buyer: result.buyer,
-    generatedPin: result.generatedPin,
-    waMessage: result.waMessage,
-    waLink: result.waLink,
-  });
 });
 
-app.patch('/api/admin/buyers/:whatsapp', requireAdmin, (req: Request, res: Response) => {
-  const result = updateBuyer(req.params.whatsapp, {
-    name: req.body?.name,
-    source: req.body?.source,
-    status: req.body?.status,
-    note: req.body?.note,
-  });
+app.patch('/api/admin/buyers/:whatsapp', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const result = await updateBuyer(req.params.whatsapp, {
+      name: req.body?.name,
+      source: req.body?.source,
+      status: req.body?.status,
+      note: req.body?.note,
+    });
 
-  if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
-    return;
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    res.json({ ok: true, buyer: result.buyer });
+  } catch (err) {
+    handleStorageError(res, 'Update buyer error', err);
   }
-
-  res.json({ ok: true, buyer: result.buyer });
 });
 
-app.delete('/api/admin/buyers/:whatsapp', requireAdmin, (req: Request, res: Response) => {
-  const result = deleteBuyer(req.params.whatsapp);
-  if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
-    return;
+app.delete('/api/admin/buyers/:whatsapp', requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const result = await deleteBuyer(req.params.whatsapp);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    handleStorageError(res, 'Delete buyer error', err);
   }
-  res.json({ ok: true });
 });
 
 // Optional webhook endpoint for automated order fulfillment (Lynk.id / Mayar / Make / Zapier)
-app.post('/api/webhook/order', (req: Request, res: Response) => {
+app.post('/api/webhook/order', async (req: Request, res: Response) => {
   const configuredSecret = process.env.WEBHOOK_SECRET?.trim() ?? '';
   if (!configuredSecret) {
     res.status(503).json({ error: 'WEBHOOK_SECRET belum dikonfigurasi di server.' });
@@ -722,19 +767,23 @@ app.post('/api/webhook/order', (req: Request, res: Response) => {
   const source = sanitizeSource(req.body?.source, 'webhook');
   const appUrl = getPublicAppUrl(req);
 
-  const result = createBuyer({ whatsapp: rawWa, name, source, note, appUrl });
-  if (!result.ok) {
-    res.status(result.status).json({ error: result.error });
-    return;
-  }
+  try {
+    const result = await createBuyer({ whatsapp: rawWa, name, source, note, appUrl });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
 
-  res.status(201).json({
-    ok: true,
-    whatsapp: result.buyer?.whatsapp,
-    pin: result.generatedPin,
-    waMessage: result.waMessage,
-    waLink: result.waLink,
-  });
+    res.status(201).json({
+      ok: true,
+      whatsapp: result.buyer?.whatsapp,
+      pin: result.generatedPin,
+      waMessage: result.waMessage,
+      waLink: result.waLink,
+    });
+  } catch (err) {
+    handleStorageError(res, 'Webhook order error', err);
+  }
 });
 
 async function startServer() {
@@ -765,7 +814,13 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Kiddo Play server listening on http://localhost:${PORT}`);
+    const storage = getStorageInfo();
+    console.log(`Kiddo Play server listening on http://localhost:${PORT} [storage=${storage.mode}]`);
+    if (isProd && !storage.persistent) {
+      console.warn(
+        'WARNING: SUPABASE_URL / SUPABASE_SECRET_KEY not set in production. Using ephemeral local JSON file!'
+      );
+    }
   });
 }
 

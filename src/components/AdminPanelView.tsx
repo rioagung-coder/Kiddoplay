@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   Copy,
+  Database,
   Download,
   ExternalLink,
   KeyRound,
@@ -43,6 +44,13 @@ interface BuyersStats {
   blocked: number;
   loggedIn: number;
   bySource: Record<BuyerSource, number>;
+}
+
+interface StorageInfo {
+  mode: 'supabase' | 'local_file';
+  persistent: boolean;
+  label: string;
+  table?: string;
 }
 
 interface GeneratedCredential {
@@ -98,6 +106,7 @@ export function AdminPanelView() {
     loggedIn: 0,
     bySource: { meta_ads: 0, instagram_organic: 0, manual: 0, webhook: 0 },
   });
+  const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState('');
   const [toast, setToast] = useState('');
@@ -134,6 +143,7 @@ export function AdminPanelView() {
     sessionStorage.removeItem(ADMIN_TOKEN_KEY);
     setToken('');
     setUsingDefaultPassword(false);
+    setStorage(null);
   }, []);
 
   const fetchBuyers = useCallback(async () => {
@@ -163,6 +173,7 @@ export function AdminPanelView() {
       }
 
       setBuyers(data.buyers || []);
+      if (data.storage) setStorage(data.storage);
       setStats(
         data.stats || {
           total: 0,
@@ -567,6 +578,34 @@ export function AdminPanelView() {
             </button>
           </div>
         </header>
+
+        {storage && (
+          <div
+            className={`rounded-2xl border px-4 py-3 text-xs flex items-start gap-2.5 ${
+              storage.persistent
+                ? 'bg-[#E6F4F1] border-[#A8DAD0] text-[#15574F]'
+                : 'bg-[#FEF1E4] border-[#F2CFA8] text-[#7D4B16]'
+            }`}
+          >
+            <Database className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <strong>Status Database: {storage.label}</strong>
+              {storage.persistent ? (
+                <span>
+                  {' '}
+                  — Data pembeli & PIN aman tersimpan permanen di tabel{' '}
+                  <code>{storage.table || 'kiddoplay_buyers'}</code>.
+                </span>
+              ) : (
+                <span>
+                  {' '}
+                  — Atur <code>SUPABASE_URL</code> dan <code>SUPABASE_SECRET_KEY</code> di
+                  Settings → Secrets agar data tidak hilang saat server restart/redeploy.
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {usingDefaultPassword && (
           <div className="rounded-2xl bg-[#FCF5DE] border border-[#EFE0A8] px-4 py-3 text-xs text-[#7F6111] flex items-start gap-2.5">

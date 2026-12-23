@@ -1,0 +1,6 @@
+{
+  "name": "Kiddo Play",
+  "description": "Pendamping orang tua untuk ide aktivitas harian anak bebas screen time dan pelacak milestone tumbuh kembang usia 1–5 tahun.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

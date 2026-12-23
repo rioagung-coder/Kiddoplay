@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 360" width="480" height="360">
+  <defs>
+    <linearGradient id="bgAbc" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F5ECF7"/>
+      <stop offset="55%" stop-color="#FAF5EC"/>
+      <stop offset="100%" stop-color="#E7C99E"/>
+    </linearGradient>
+    <linearGradient id="woodTableA" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#DFB684"/>
+      <stop offset="100%" stop-color="#C89763"/>
+    </linearGradient>
+    <linearGradient id="coralSq" x1="0.2" y1="0.15" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#EC917A"/>
+      <stop offset="60%" stop-color="#D96B52"/>
+      <stop offset="100%" stop-color="#B14A34"/>
+    </linearGradient>
+    <linearGradient id="blueTriA" x1="0.2" y1="0.15" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#6EA3C7"/>
+      <stop offset="60%" stop-color="#4B82A8"/>
+      <stop offset="100%" stop-color="#356280"/>
+    </linearGradient>
+    <linearGradient id="purpleDia" x1="0.2" y1="0.15" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#A490C4"/>
+      <stop offset="60%" stop-color="#7D6A9E"/>
+      <stop offset="100%" stop-color="#5B4979"/>
+    </linearGradient>
+    <filter id="softShadowA" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="7" stdDeviation="5" flood-color="#5B4128" flood-opacity="0.22"/>
+    </filter>
+    <filter id="matShadowA" x="-5%" y="-10%" width="110%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="6" flood-color="#5B4128" flood-opacity="0.18"/>
+    </filter>
+  </defs>
+
+  <rect width="480" height="360" fill="url(#bgAbc)"/>
+  <rect x="110" y="0" width="260" height="165" rx="10" fill="#FFFDF6" opacity="0.72"/>
+  <rect x="236" y="0" width="8" height="165" fill="#D5AF82" opacity="0.45"/>
+  <rect x="110" y="96" width="260" height="7" fill="#D5AF82" opacity="0.4"/>
+
+  <g opacity="0.5">
+    <ellipse cx="42" cy="70" rx="22" ry="42" transform="rotate(-28 42 70)" fill="#DF856F"/>
+    <ellipse cx="78" cy="48" rx="16" ry="34" transform="rotate(14 78 48)" fill="#6FA4C7"/>
+    <ellipse cx="436" cy="64" rx="20" ry="38" transform="rotate(24 436 64)" fill="#9681B8"/>
+    <ellipse cx="404" cy="44" rx="15" ry="30" transform="rotate(-18 404 44)" fill="#B8A6D4"/>
+  </g>
+
+  <rect x="0" y="148" width="480" height="212" fill="url(#woodTableA)"/>
+  <g stroke="#B3804E" stroke-width="1.5" opacity="0.24" fill="none">
+    <path d="M0 190 Q120 184 240 192 T480 188"/>
+    <path d="M0 245 Q150 253 310 242 T480 248"/>
+    <path d="M0 302 Q180 296 340 306 T480 300"/>
+    <path d="M0 338 Q120 344 260 336 T480 340"/>
+  </g>
+
+  <g filter="matShadowA">
+    <rect x="26" y="112" width="428" height="190" rx="18" fill="#FFFDF8"/>
+    <rect x="36" y="122" width="408" height="170" rx="12" fill="none" stroke="#EAE1CE" stroke-width="2" stroke-dasharray="6 5"/>
+    <g stroke="#EFE6D3" stroke-width="3" stroke-linecap="round">
+      <line x1="20" y1="130" x2="26" y2="130"/><line x1="20" y1="146" x2="26" y2="146"/>
+      <line x1="20" y1="162" x2="26" y2="162"/><line x1="20" y1="178" x2="26" y2="178"/>
+      <line x1="20" y1="194" x2="26" y2="194"/><line x1="20" y1="210" x2="26" y2="210"/>
+      <line x1="20" y1="226" x2="26" y2="226"/><line x1="20" y1="242" x2="26" y2="242"/>
+      <line x1="20" y1="258" x2="26" y2="258"/><line x1="20" y1="274" x2="26" y2="274"/>
+      <line x1="454" y1="130" x2="460" y2="130"/><line x1="454" y1="146" x2="460" y2="146"/>
+      <line x1="454" y1="162" x2="460" y2="162"/><line x1="454" y1="178" x2="460" y2="178"/>
+      <line x1="454" y1="194" x2="460" y2="194"/><line x1="454" y1="210" x2="460" y2="210"/>
+      <line x1="454" y1="226" x2="460" y2="226"/><line x1="454" y1="242" x2="460" y2="242"/>
+      <line x1="454" y1="258" x2="460" y2="258"/><line x1="454" y1="274" x2="460" y2="274"/>
+    </g>
+  </g>
+
+  <rect x="46" y="148" width="184" height="106" rx="22" fill="#F6F1FA" stroke="#D2C6E2" stroke-width="2" stroke-dasharray="5 4"/>
+  <rect x="250" y="148" width="184" height="106" rx="22" fill="#F6F1FA" stroke="#D2C6E2" stroke-width="2" stroke-dasharray="5 4"/>
+
+  <circle cx="80" cy="272" r="4" fill="#D96B52"/>
+  <circle cx="138" cy="272" r="4" fill="#4B82A8"/>
+  <circle cx="196" cy="272" r="4" fill="#7D6A9E"/>
+  <circle cx="284" cy="272" r="4" fill="#D96B52"/>
+  <circle cx="342" cy="272" r="4" fill="#4B82A8"/>
+  <circle cx="400" cy="272" r="4" fill="#7D6A9E"/>
+
+  <!-- Pattern shapes: ABC (Coral Square, Blue Triangle, Purple Diamond) x 2 -->
+  <g filter="softShadowA">
+    <!-- Group 1 -->
+    <rect x="57" y="178" width="46" height="46" rx="10" fill="url(#coralSq)" stroke="#FFFFFF" stroke-width="3"/>
+    <rect x="65" y="185" width="14" height="6" rx="3" fill="#FFFFFF" opacity="0.42"/>
+
+    <g transform="translate(138 204)">
+      <path d="M0 -30 L28 21 L-28 21 Z" fill="url(#blueTriA)" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+      <ellipse cx="-5" cy="-5" rx="4" ry="7" transform="rotate(28 -5 -5)" fill="#FFFFFF" opacity="0.38"/>
+    </g>
+
+    <g transform="translate(196 201)">
+      <path d="M0 -29 L26 0 L0 29 L-26 0 Z" fill="url(#purpleDia)" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+      <ellipse cx="-7" cy="-8" rx="4" ry="7" transform="rotate(42 -7 -8)" fill="#FFFFFF" opacity="0.38"/>
+    </g>
+
+    <!-- Group 2 -->
+    <rect x="261" y="178" width="46" height="46" rx="10" fill="url(#coralSq)" stroke="#FFFFFF" stroke-width="3"/>
+    <rect x="269" y="185" width="14" height="6" rx="3" fill="#FFFFFF" opacity="0.42"/>
+
+    <g transform="translate(342 204)">
+      <path d="M0 -30 L28 21 L-28 21 Z" fill="url(#blueTriA)" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+      <ellipse cx="-5" cy="-5" rx="4" ry="7" transform="rotate(28 -5 -5)" fill="#FFFFFF" opacity="0.38"/>
+    </g>
+
+    <g transform="translate(400 201)">
+      <path d="M0 -29 L26 0 L0 29 L-26 0 Z" fill="url(#purpleDia)" stroke="#FFFFFF" stroke-width="3" stroke-linejoin="round"/>
+      <ellipse cx="-7" cy="-8" rx="4" ry="7" transform="rotate(42 -7 -8)" fill="#FFFFFF" opacity="0.38"/>
+    </g>
+  </g>
+
+  <path d="M236 201 L244 201" stroke="#C8B99D" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 5"/>
+</svg>

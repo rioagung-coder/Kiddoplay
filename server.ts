@@ -47,9 +47,9 @@ function getAudioAi(): GoogleGenAI {
 }
 
 type TtsModel = 'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts';
-type AllowedVoice = 'Kore' | 'Zephyr' | 'Puck';
+type AllowedVoice = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
 
-const ALLOWED_VOICES = new Set<AllowedVoice>(['Kore', 'Zephyr', 'Puck']);
+const ALLOWED_VOICES = new Set<AllowedVoice>(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
 
 // Bounded in-memory caches for instant replay without re-spending quota
 const WAV_CACHE_MAX = 220;
@@ -95,14 +95,41 @@ function sanitizeVoice(raw: unknown): AllowedVoice {
   return 'Kore';
 }
 
-function defaultStyle(lang: 'id-ID' | 'en-US', expressive: boolean): string {
+function defaultStyle(
+  lang: 'id-ID' | 'en-US',
+  expressive: boolean,
+  voice: AllowedVoice = 'Kore'
+): string {
+  const isMale = voice === 'Charon' || voice === 'Fenrir' || voice === 'Puck';
+  const isSibling = voice === 'Zephyr';
+
   if (expressive) {
-    return lang === 'id-ID'
-      ? 'Warm, affectionate, highly expressive Indonesian mother and storyteller speaking naturally to a toddler with smiling tone, natural breathing, gentle rises and falls in pitch, lively emotion, never flat or robotic'
-      : 'Warm, cheerful, highly expressive preschool teacher speaking naturally to a toddler with smiling tone, lively intonation, clear pronunciation, never flat or robotic';
+    if (lang === 'id-ID') {
+      if (isMale) {
+        return 'Warm, friendly, calm Indonesian father with a natural deep male baritone voice speaking playfully and gently to a young child, relaxed pacing, warm paternal smile, unmistakably male voice, never flat or robotic';
+      }
+      if (isSibling) {
+        return 'Cheerful, lively, bright young Indonesian older sibling telling a fun playful story to a toddler with upbeat youthful energy, smiling expressive intonation, never flat or robotic';
+      }
+      return 'Warm, affectionate, highly expressive Indonesian mother and storyteller speaking naturally to a toddler with smiling tone, natural breathing, gentle rises and falls in pitch, lively emotion, never flat or robotic';
+    }
+    if (isMale) {
+      return 'Warm, friendly father with a natural deep male voice speaking kindly and playfully to a young child, lively reassuring intonation, never flat or robotic';
+    }
+    return 'Warm, cheerful, highly expressive preschool teacher speaking naturally to a toddler with smiling tone, lively intonation, clear pronunciation, never flat or robotic';
   }
-  return lang === 'id-ID'
-    ? 'Warm, gentle, natural Indonesian mother speaking kindly and clearly to a young child'
+
+  if (lang === 'id-ID') {
+    if (isMale) {
+      return 'Warm, calm, friendly Indonesian father with a natural male voice speaking kindly and clearly to a young child';
+    }
+    if (isSibling) {
+      return 'Cheerful, energetic young Indonesian older sibling speaking clearly and warmly to a young child';
+    }
+    return 'Warm, gentle, natural Indonesian mother speaking kindly and clearly to a young child';
+  }
+  return isMale
+    ? 'Warm, calm father with a natural male voice speaking clearly and kindly to a young child'
     : 'Warm, gentle, cheerful preschool teacher speaking clearly and kindly to a young child';
 }
 
@@ -138,7 +165,7 @@ app.post('/api/tts', async (req: Request, res: Response) => {
       return;
     }
 
-    const style = rawStyle || defaultStyle(lang, quality === 'expressive');
+    const style = rawStyle || defaultStyle(lang, quality === 'expressive', voice);
     const cacheKey = `${quality}|${voice}|${lang}|${style}|${rawText}`;
     const cached = wavCache.get(cacheKey);
     if (cached) {
@@ -265,7 +292,7 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
     return;
   }
 
-  const style = rawStyle || defaultStyle(lang, quality === 'expressive');
+  const style = rawStyle || defaultStyle(lang, quality === 'expressive', voice);
   const cacheKey = `pcm|${quality}|${voice}|${lang}|${style}|${rawText}`;
   const cached = pcmCache.get(cacheKey);
   if (cached) {

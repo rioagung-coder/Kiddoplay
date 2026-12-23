@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, RotateCcw, Volume2 } from 'lucide-react';
-import { playGentleChime, speakText } from '../../utils/speech';
+import { playGentleChime, prefetchAiVoice, speakText, stopSpeech } from '../../utils/speech';
+import { FireworkBurst } from './FireworkBurst';
 
 interface PatternToken {
   id: string;
@@ -70,8 +71,30 @@ export function PatternTrain() {
   const [roundIdx, setRoundIdx] = useState(0);
   const [solved, setSolved] = useState(0);
   const [status, setStatus] = useState<'idle' | 'correct' | 'retry'>('idle');
+  const [fireworkBurstId, setFireworkBurstId] = useState(0);
+
+  const timersRef = useRef<number[]>([]);
+  const clearTimers = () => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  };
 
   const round = ROUNDS[roundIdx];
+
+  useEffect(() => {
+    prefetchAiVoice(`Betul sekali! Berikutnya adalah ${round.answer.label}.`, {
+      lang: 'id-ID',
+      voice: 'Kore',
+      quality: 'expressive',
+    });
+  }, [round]);
+
+  useEffect(() => {
+    return () => {
+      clearTimers();
+      stopSpeech();
+    };
+  }, []);
 
   const handleHearPattern = () => {
     const names = round.sequence.map((t) => t.label).join(', ');
@@ -81,14 +104,51 @@ export function PatternTrain() {
   const handlePick = (option: PatternToken) => {
     if (status === 'correct') return;
     if (option.id === round.answer.id) {
+      clearTimers();
       setStatus('correct');
       setSolved((prev) => prev + 1);
+      setFireworkBurstId((n) => n + 1);
       playGentleChime('success');
-      speakText(`Betul sekali! Berikutnya adalah ${option.label}.`, { lang: 'id-ID' });
-      window.setTimeout(() => {
+
+      let visualDone = false;
+      let voiceDone = false;
+      let advanced = false;
+
+      const tryAdvance = () => {
+        if (advanced || !visualDone || !voiceDone) return;
+        advanced = true;
+        clearTimers();
         setRoundIdx((prev) => (prev + 1) % ROUNDS.length);
         setStatus('idle');
-      }, 1400);
+      };
+
+      timersRef.current.push(
+        window.setTimeout(() => {
+          visualDone = true;
+          tryAdvance();
+        }, 1400),
+        window.setTimeout(() => {
+          visualDone = true;
+          voiceDone = true;
+          tryAdvance();
+        }, 5500)
+      );
+
+      speakText(`Betul sekali! Berikutnya adalah ${option.label}.`, {
+        lang: 'id-ID',
+        onEnd: () => {
+          timersRef.current.push(
+            window.setTimeout(() => {
+              voiceDone = true;
+              tryAdvance();
+            }, 220)
+          );
+        },
+        onError: () => {
+          voiceDone = true;
+          tryAdvance();
+        },
+      });
     } else {
       setStatus('retry');
       playGentleChime('retry');
@@ -97,9 +157,12 @@ export function PatternTrain() {
   };
 
   const handleRestart = () => {
+    clearTimers();
+    stopSpeech();
     setRoundIdx(0);
     setSolved(0);
     setStatus('idle');
+    setFireworkBurstId(0);
   };
 
   return (
@@ -116,7 +179,8 @@ export function PatternTrain() {
         </span>
       </div>
 
-      <div className="rounded-3xl bg-white border border-[#EAE2D3] p-5 space-y-4 text-center">
+      <div className="relative overflow-hidden rounded-3xl bg-white border border-[#EAE2D3] p-5 space-y-4 text-center">
+        <FireworkBurst burstId={fireworkBurstId} />
         <div className="flex items-center justify-between text-xs text-[#526E79]">
           <span className="font-semibold">Gerbong pola</span>
           <span className="tabular-nums">
@@ -134,10 +198,10 @@ export function PatternTrain() {
             </div>
           ))}
           <div
-            className={`w-12 h-12 rounded-2xl border-2 border-dashed flex items-center justify-center text-lg font-bold ${
+            className={`w-12 h-12 rounded-2xl border-2 flex items-center justify-center text-lg font-bold transition-all ${
               status === 'correct'
-                ? 'bg-[#E6F4F1] border-[#2A9D8F] text-[#2A9D8F]'
-                : 'bg-[#FEF1E4]/60 border-[#F4A261] text-[#B25E21]'
+                ? 'bg-[#E6F4F1] border-[#2A9D8F] text-[#2A9D8F] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
+                : 'border-dashed bg-[#FEF1E4]/60 border-[#F4A261] text-[#B25E21]'
             }`}
           >
             {status === 'correct' ? (
@@ -175,7 +239,11 @@ export function PatternTrain() {
             key={opt.id}
             type="button"
             onClick={() => handlePick(opt)}
-            className="min-h-[104px] rounded-3xl bg-white border-2 border-[#EAE2D3] hover:border-[#2A9D8F] p-3 flex flex-col items-center justify-center gap-1.5 transition-all active:scale-[0.97] cursor-pointer"
+            className={`min-h-[104px] rounded-3xl bg-white border-2 p-3 flex flex-col items-center justify-center gap-1.5 transition-all active:scale-[0.97] cursor-pointer ${
+              status === 'correct' && opt.id === round.answer.id
+                ? 'border-[#2A9D8F] bg-[#E6F4F1] ring-2 ring-[#E9C46A]/80'
+                : 'border-[#EAE2D3] hover:border-[#2A9D8F]'
+            }`}
           >
             <TokenBadge token={opt} size={42} />
             <span className="text-[11px] font-semibold text-[#526E79] leading-tight text-center">

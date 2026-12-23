@@ -6,6 +6,7 @@ import {
   Grid2x2,
   Layers,
   Lock,
+  Music,
   Palette,
   Pause,
   Play,
@@ -25,10 +26,12 @@ import { PhonicsStudio } from './arena/PhonicsStudio';
 import { StoryPrompts } from './arena/StoryPrompts';
 import { PatternTrain } from './arena/PatternTrain';
 import { MemoryFlip } from './arena/MemoryFlip';
+import { RhythmMusicLab } from './arena/RhythmMusicLab';
 import { ArenaGameLibrary } from './arena/ArenaGameLibrary';
 import { MiniGameRunner } from './arena/MiniGameRunner';
 import { ARENA_GAMES } from '../data/arenaGamesCatalog';
 import type { ArenaGame } from '../types/arenaGames';
+import rhythmMusicThumb from '../assets/images/rhythm_music_lab_thumb_1798043637875.jpg';
 
 const ARENA_COMPLETED_KEY = 'kiddoplay_arena_completed_v1';
 
@@ -51,6 +54,7 @@ type ArenaView =
   | 'memory'
   | 'phonics'
   | 'story'
+  | 'music'
   | 'catalogGame';
 
 interface ArenaTabProps {
@@ -265,7 +269,7 @@ export function ArenaTab({
           <header>
             <h1 className="text-[24px] leading-tight font-bold text-[#264653]">Arena Main</h1>
             <p className="text-xs text-[#526E79] mt-0.5">
-              6 wahana utama + {ARENA_GAMES.length} permainan interaktif bersuara untuk {childName}
+              7 wahana utama + {ARENA_GAMES.length} permainan interaktif bersuara untuk {childName}
             </p>
           </header>
 
@@ -413,6 +417,35 @@ export function ArenaTab({
                 </p>
               </div>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setView('music')}
+              className="w-full rounded-3xl bg-white border border-[#EAE2D3] hover:border-[#2A9D8F] overflow-hidden text-left transition-all active:scale-[0.99] cursor-pointer flex items-stretch"
+            >
+              <div className="w-24 shrink-0 bg-[#F7F3EB] border-r border-[#EAE2D3]">
+                <img
+                  src={rhythmMusicThumb}
+                  alt="Rhythm & Music Lab"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              </div>
+              <div className="p-3.5 min-w-0 flex-1 flex flex-col justify-center">
+                <div className="text-[10.5px] font-bold text-[#1E756B] mb-0.5 flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-lg bg-[#E6F4F1] text-[#2A9D8F] inline-flex items-center justify-center shrink-0">
+                    <Music className="w-3 h-3" />
+                  </span>
+                  <span>Reggio · Montessori & EYFS</span>
+                </div>
+                <div className="text-[15px] font-bold text-[#264653] leading-snug">
+                  Rhythm & Music Lab
+                </div>
+                <p className="text-xs text-[#526E79] mt-0.5 leading-snug">
+                  Xilofon kayu pentatonik & pola ketukan tepuk tangan tenang.
+                </p>
+              </div>
+            </button>
           </section>
 
           <ArenaGameLibrary
@@ -437,6 +470,7 @@ export function ArenaTab({
           {view === 'memory' && <MemoryFlip />}
           {view === 'phonics' && <PhonicsStudio />}
           {view === 'story' && <StoryPrompts />}
+          {view === 'music' && <RhythmMusicLab />}
           {view === 'catalogGame' && selectedGame && (
             <MiniGameRunner
               game={selectedGame}

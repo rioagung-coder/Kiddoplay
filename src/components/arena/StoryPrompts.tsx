@@ -1,18 +1,62 @@
 import { useEffect, useState } from 'react';
-import { Package, RefreshCw, Square, Volume2 } from 'lucide-react';
+import { Loader2, Package, RefreshCw, Square, Volume2 } from 'lucide-react';
 import { STORY_PROMPTS } from '../../data/arenaData';
 import { playAudio, stopSpeech, VoicePersona } from '../../utils/speech';
 
-const VOICE_OPTIONS: Array<{ id: VoicePersona; label: string; desc: string; pitch: number }> = [
-  { id: 'Kore', label: 'Bunda', desc: 'Hangat & lembut', pitch: 1.04 },
-  { id: 'Zephyr', label: 'Kakak', desc: 'Ceria & ekspresif', pitch: 1.12 },
-  { id: 'Puck', label: 'Ayah', desc: 'Ramah & santai', pitch: 0.94 },
+interface StoryVoiceOption {
+  id: VoicePersona;
+  slug: 'bunda' | 'kakak' | 'ayah';
+  label: string;
+  desc: string;
+  rate: number;
+  pitch: number;
+  style: string;
+}
+
+const VOICE_OPTIONS: StoryVoiceOption[] = [
+  {
+    id: 'Kore',
+    slug: 'bunda',
+    label: 'Bunda',
+    desc: 'Hangat & lembut',
+    rate: 0.94,
+    pitch: 1.04,
+    style:
+      'Warm, affectionate, gentle Indonesian mother with a soothing adult female voice reading a pretend-play story directly to her toddler. Smiling tone, cozy pacing, lively gentle rises on exclamations, natural human warmth, never flat or robotic.',
+  },
+  {
+    id: 'Zephyr',
+    slug: 'kakak',
+    label: 'Kakak',
+    desc: 'Ceria & ekspresif',
+    rate: 1.02,
+    pitch: 1.2,
+    style:
+      'Cheerful, bright, playful young Indonesian older sibling (energetic teen voice) inviting a little sibling to play pretend. Upbeat youthful cadence, joyful smiling expressions, animated wonder, clearly younger than a parent, never robotic.',
+  },
+  {
+    id: 'Charon',
+    slug: 'ayah',
+    label: 'Ayah',
+    desc: 'Ramah & santai',
+    rate: 0.91,
+    pitch: 0.82,
+    style:
+      'Warm, calm, friendly Indonesian father with a natural deep adult male baritone voice reading a fun pretend-play story to his young child. Relaxed, reassuring, playful paternal tone, unmistakably deep male voice, never female, never flat or robotic.',
+  },
 ];
+
+function getPersonaAudioSrc(baseAudioSrc: string, slug: StoryVoiceOption['slug']): string {
+  const trimmed = (baseAudioSrc || '').trim();
+  if (!trimmed) return '';
+  return trimmed.replace(/\.mp3$/i, `-${slug}.mp3`);
+}
 
 export function StoryPrompts() {
   const [index, setIndex] = useState(0);
   const [voice, setVoice] = useState<VoicePersona>('Kore');
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const prompt = STORY_PROMPTS[index];
@@ -22,32 +66,67 @@ export function StoryPrompts() {
     return () => stopSpeech();
   }, []);
 
-  const handleToggleNarrate = () => {
-    if (isPlaying) {
-      stopSpeech();
-      setIsPlaying(false);
-      setErrorMsg(null);
-      return;
-    }
-
+  const startNarration = (voiceOpt: StoryVoiceOption) => {
     setErrorMsg(null);
     setIsPlaying(true);
-    playAudio(prompt.audioSrc, `${prompt.title}. ${prompt.narration}`, {
+    setIsLoading(false);
+
+    const personaAudioFile = getPersonaAudioSrc(prompt.audioSrc, voiceOpt.slug);
+    const storyText = `${prompt.title}! ${prompt.expressiveNarration || prompt.narration}`;
+
+    playAudio(personaAudioFile, storyText, {
       lang: 'id-ID',
-      rate: 0.95,
-      pitch: selectedVoice.pitch,
-      onStart: () => setIsPlaying(true),
-      onEnd: () => setIsPlaying(false),
+      voice: voiceOpt.id,
+      style: voiceOpt.style,
+      quality: 'expressive',
+      rate: voiceOpt.rate,
+      pitch: voiceOpt.pitch,
+      onLoading: () => setIsLoading(true),
+      onStart: () => {
+        setIsLoading(false);
+        setIsPlaying(true);
+      },
+      onEnd: () => {
+        setIsLoading(false);
+        setIsPlaying(false);
+      },
       onError: (msg) => {
         setErrorMsg(msg);
+        setIsLoading(false);
         setIsPlaying(false);
       },
     });
   };
 
+  const handleToggleNarrate = () => {
+    if (isPlaying || isLoading) {
+      stopSpeech();
+      setIsPlaying(false);
+      setIsLoading(false);
+      setErrorMsg(null);
+      return;
+    }
+
+    startNarration(selectedVoice);
+  };
+
+  const handleSelectVoice = (opt: StoryVoiceOption) => {
+    const wasActive = isPlaying || isLoading;
+    stopSpeech();
+    setIsPlaying(false);
+    setIsLoading(false);
+    setErrorMsg(null);
+    setVoice(opt.id);
+
+    if (wasActive) {
+      startNarration(opt);
+    }
+  };
+
   const handleNextPrompt = () => {
     stopSpeech();
     setIsPlaying(false);
+    setIsLoading(false);
     setErrorMsg(null);
     setIndex((prev) => (prev + 1) % STORY_PROMPTS.length);
   };
@@ -76,9 +155,9 @@ export function StoryPrompts() {
           “{prompt.narration}”
         </p>
 
-        {/* Storyteller tone selector (used by fallback speech tone) */}
+        {/* Storyteller character selector */}
         <div className="space-y-1.5">
-          <div className="text-[11px] font-bold text-[#526E79]">Nuansa suara pendongeng</div>
+          <div className="text-[11px] font-bold text-[#526E79]">Pilih suara pendongeng</div>
           <div className="grid grid-cols-3 gap-2">
             {VOICE_OPTIONS.map((opt) => {
               const active = voice === opt.id;
@@ -86,14 +165,10 @@ export function StoryPrompts() {
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => {
-                    stopSpeech();
-                    setIsPlaying(false);
-                    setVoice(opt.id);
-                  }}
-                  className={`rounded-2xl px-2 py-2 border text-center transition-all cursor-pointer ${
+                  onClick={() => handleSelectVoice(opt)}
+                  className={`rounded-2xl px-2 py-2.5 border text-center transition-all cursor-pointer ${
                     active
-                      ? 'bg-[#E6F4F1] border-[#2A9D8F] text-[#1E756B]'
+                      ? 'bg-[#E6F4F1] border-[#2A9D8F] text-[#1E756B] shadow-xs'
                       : 'bg-[#FFFDF9] border-[#EAE2D3] text-[#45606A]'
                   }`}
                 >
@@ -129,12 +204,17 @@ export function StoryPrompts() {
             type="button"
             onClick={handleToggleNarrate}
             className={`h-12 rounded-2xl text-sm font-bold flex items-center justify-center gap-2 transition-all active:scale-[0.98] cursor-pointer ${
-              isPlaying
+              isPlaying || isLoading
                 ? 'bg-[#D96B43] text-white'
                 : 'bg-[#2A9D8F] hover:bg-[#218075] text-white shadow-sm shadow-[#2A9D8F]/20'
             }`}
           >
-            {isPlaying ? (
+            {isLoading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Suara {selectedVoice.label}...</span>
+              </>
+            ) : isPlaying ? (
               <>
                 <Square className="w-4 h-4 fill-current" />
                 <span>Stop Suara</span>
@@ -142,7 +222,7 @@ export function StoryPrompts() {
             ) : (
               <>
                 <Volume2 className="w-5 h-5" />
-                <span>Bacakan</span>
+                <span>Bacakan ({selectedVoice.label})</span>
               </>
             )}
           </button>
@@ -159,8 +239,7 @@ export function StoryPrompts() {
       </article>
 
       <p className="text-xs text-center text-[#6B848E] px-2">
-        Memutar file audio lokal jika tersedia, atau otomatis membacakan narasi dengan suara
-        perangkat tanpa kuota API.
+        Suara narasi otomatis menyesuaikan karakter pendongeng ({selectedVoice.label}) yang dipilih.
       </p>
     </div>
   );

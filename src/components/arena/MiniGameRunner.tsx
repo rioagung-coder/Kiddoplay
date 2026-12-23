@@ -16,9 +16,11 @@ import {
   isAiVoiceEnabled,
   playAudio,
   playGentleChime,
+  prefetchAiVoice,
   setAiVoiceEnabled,
   stopSpeech,
 } from '../../utils/speech';
+import { FireworkBurst } from './FireworkBurst';
 import { GameElementArt } from './GameElementArt';
 import { CountableObjects } from './PhonicsObjectArt';
 import { PosePohonStepArt } from './PosePohonStepArt';
@@ -72,6 +74,8 @@ export function MiniGameRunner({
   const [feedback, setFeedback] = useState<'idle' | 'correct' | 'retry'>('idle');
   const [feedbackText, setFeedbackText] = useState('');
   const [locked, setLocked] = useState(false);
+  const [fireworkBurstId, setFireworkBurstId] = useState(0);
+  const [celebratedKey, setCelebratedKey] = useState<string | null>(null);
 
   // Sorting state
   const [sortDone, setSortDone] = useState<string[]>([]);
@@ -88,10 +92,20 @@ export function MiniGameRunner({
   const [actionSecLeft, setActionSecLeft] = useState(0);
 
   const advanceTimerRef = useRef<number | null>(null);
+  const safetyTimerRef = useRef<number | null>(null);
+  const postVoiceTimerRef = useRef<number | null>(null);
   const clearAdvanceTimer = () => {
     if (advanceTimerRef.current !== null) {
       window.clearTimeout(advanceTimerRef.current);
       advanceTimerRef.current = null;
+    }
+    if (safetyTimerRef.current !== null) {
+      window.clearTimeout(safetyTimerRef.current);
+      safetyTimerRef.current = null;
+    }
+    if (postVoiceTimerRef.current !== null) {
+      window.clearTimeout(postVoiceTimerRef.current);
+      postVoiceTimerRef.current = null;
     }
   };
   const scheduleAdvance = (fn: () => void, ms: number) => {
@@ -129,6 +143,8 @@ export function MiniGameRunner({
     setFeedback('idle');
     setFeedbackText('');
     setLocked(false);
+    setFireworkBurstId(0);
+    setCelebratedKey(null);
     setSortDone([]);
     setMemRound(0);
     setFlippedIds([]);
@@ -141,12 +157,35 @@ export function MiniGameRunner({
     };
   }, [game]);
 
+  // Pre-warm praise voice-over for the active question so audio starts immediately with zero lag
+  useEffect(() => {
+    if (muted || !useAiVoice || finished) return;
+    const voiceOpts = { lang: 'id-ID' as const, voice: 'Kore' as const, quality: 'expressive' as const };
+    if (game.category === 'quiz') {
+      const q = game.questions[stepIdx];
+      if (q) prefetchAiVoice(`Benar sekali! ${q.fact}`, voiceOpts);
+    } else if (game.category === 'counting') {
+      const r = game.rounds[stepIdx];
+      if (r) prefetchAiVoice(`Hebat! Jumlahnya tepat ${r.count}.`, voiceOpts);
+    } else if (game.category === 'sorting') {
+      const current = game.items.find((it) => !sortDone.includes(it.id));
+      if (current) {
+        const groupName = current.group === 'A' ? game.groupA.label : game.groupB.label;
+        prefetchAiVoice(`${current.label} masuk ke kelompok ${groupName}.`, voiceOpts);
+      }
+    } else if (game.category === 'pattern') {
+      const p = game.puzzles[stepIdx];
+      if (p) prefetchAiVoice(`Tepat sekali! Berikutnya ${p.answer.label}.`, voiceOpts);
+    }
+  }, [game, stepIdx, sortDone, finished, muted, useAiVoice]);
+
   useEffect(() => {
     if (game.category !== 'action' || !actionRunning || actionSecLeft <= 0) return;
     const t = window.setTimeout(() => {
       if (actionSecLeft <= 1) {
         setActionRunning(false);
         setActionSecLeft(0);
+        setFireworkBurstId((n) => n + 1);
         if (!muted) playGentleChime('success');
       } else {
         setActionSecLeft((s) => s - 1);
@@ -155,8 +194,15 @@ export function MiniGameRunner({
     return () => window.clearTimeout(t);
   }, [game.category, actionRunning, actionSecLeft, muted]);
 
-  const speak = (audioFile: string, text: string) => {
-    if (muted) return;
+  const speak = (
+    audioFile: string,
+    text: string,
+    callbacks?: { onEnd?: () => void; onError?: () => void }
+  ) => {
+    if (muted) {
+      callbacks?.onEnd?.();
+      return;
+    }
     setVoiceNotice('');
     playAudio(audioFile, text, {
       lang: 'id-ID',
@@ -167,14 +213,86 @@ export function MiniGameRunner({
       preferAiVoice: useAiVoice,
       onLoading: () => setVoiceLoading(true),
       onStart: () => setVoiceLoading(false),
-      onEnd: () => setVoiceLoading(false),
+      onEnd: () => {
+        setVoiceLoading(false);
+        callbacks?.onEnd?.();
+      },
       onModeUsed: (mode) => setVoiceMode(mode),
       onNotice: (msg) => {
         setVoiceLoading(false);
         setVoiceNotice(msg);
       },
-      onError: () => setVoiceLoading(false),
+      onError: () => {
+        setVoiceLoading(false);
+        callbacks?.onError?.();
+      },
     });
+  };
+
+  /**
+   * Triggers firework celebration + immediate praise voice-over, and only transitions
+   * to the next question AFTER both the firework animation and voice-over finish.
+   */
+  const celebrateAndAdvance = (
+    praiseVoiceText: string,
+    displayFeedback: string,
+    highlightKey: string | null,
+    onAdvance: () => void,
+    minVisualMs = 1400
+  ) => {
+    clearAdvanceTimer();
+    setLocked(true);
+    setFeedback('correct');
+    setFeedbackText(displayFeedback);
+    setCelebratedKey(highlightKey);
+    setFireworkBurstId((n) => n + 1);
+
+    if (!muted) {
+      playGentleChime('success');
+    }
+
+    let visualDone = false;
+    let voiceDone = muted || !praiseVoiceText.trim();
+    let advanced = false;
+
+    const tryAdvance = () => {
+      if (advanced) return;
+      if (visualDone && voiceDone) {
+        advanced = true;
+        clearAdvanceTimer();
+        setCelebratedKey(null);
+        onAdvance();
+      }
+    };
+
+    advanceTimerRef.current = window.setTimeout(() => {
+      advanceTimerRef.current = null;
+      visualDone = true;
+      tryAdvance();
+    }, minVisualMs);
+
+    safetyTimerRef.current = window.setTimeout(() => {
+      safetyTimerRef.current = null;
+      visualDone = true;
+      voiceDone = true;
+      tryAdvance();
+    }, 5800);
+
+    if (!muted && praiseVoiceText.trim()) {
+      speak('', praiseVoiceText, {
+        onEnd: () => {
+          postVoiceTimerRef.current = window.setTimeout(() => {
+            postVoiceTimerRef.current = null;
+            voiceDone = true;
+            tryAdvance();
+          }, 240);
+        },
+        onError: () => {
+          voiceDone = true;
+          tryAdvance();
+        },
+      });
+    }
   };
 
   const toggleAiVoice = () => {
@@ -191,10 +309,12 @@ export function MiniGameRunner({
     clearAdvanceTimer();
     setFinished(true);
     setLocked(false);
+    setCelebratedKey(null);
+    setFireworkBurstId((n) => n + 1);
     onComplete(game.id);
     if (!muted) {
       playGentleChime('complete');
-      speak(game.audioSrc, `Hore! Permainan ${game.title} selesai. Hebat sekali!`);
+      speak('', `Hore! Permainan ${game.title} selesai. Hebat sekali!`);
     }
   };
 
@@ -208,6 +328,8 @@ export function MiniGameRunner({
     setFeedback('idle');
     setFeedbackText('');
     setLocked(false);
+    setFireworkBurstId(0);
+    setCelebratedKey(null);
     setSortDone([]);
     setMemRound(0);
     setFlippedIds([]);
@@ -241,23 +363,21 @@ export function MiniGameRunner({
     if (game.category !== 'quiz' || locked) return;
     const q = game.questions[stepIdx];
     if (optionId === q.answerId) {
-      setLocked(true);
-      setFeedback('correct');
-      setFeedbackText(`Benar! ${q.fact}`);
-      if (!muted) {
-        playGentleChime('success');
-        speak(q.audioSrc, `Benar sekali! ${q.fact}`);
-      }
-      scheduleAdvance(() => {
-        if (stepIdx + 1 >= game.questions.length) {
-          finishGame();
-        } else {
-          setStepIdx((i) => i + 1);
-          setFeedback('idle');
-          setFeedbackText('');
-          setLocked(false);
+      celebrateAndAdvance(
+        `Benar sekali! ${q.fact}`,
+        `Benar! ${q.fact}`,
+        optionId,
+        () => {
+          if (stepIdx + 1 >= game.questions.length) {
+            finishGame();
+          } else {
+            setStepIdx((i) => i + 1);
+            setFeedback('idle');
+            setFeedbackText('');
+            setLocked(false);
+          }
         }
-      }, 1350);
+      );
     } else {
       setFeedback('retry');
       setFeedbackText(`Itu ${optionLabel}. Yuk coba pilihan lain ya!`);
@@ -272,23 +392,21 @@ export function MiniGameRunner({
     if (game.category !== 'counting' || locked) return;
     const r = game.rounds[stepIdx];
     if (val === r.count) {
-      setLocked(true);
-      setFeedback('correct');
-      setFeedbackText(`Hebat! Jumlahnya tepat ${r.count}.`);
-      if (!muted) {
-        playGentleChime('success');
-        speak(r.audioSrc, `Hebat! Jumlahnya tepat ${r.count}.`);
-      }
-      scheduleAdvance(() => {
-        if (stepIdx + 1 >= game.rounds.length) {
-          finishGame();
-        } else {
-          setStepIdx((i) => i + 1);
-          setFeedback('idle');
-          setFeedbackText('');
-          setLocked(false);
+      celebrateAndAdvance(
+        `Hebat! Jumlahnya tepat ${r.count}.`,
+        `Hebat! Jumlahnya tepat ${r.count}.`,
+        String(val),
+        () => {
+          if (stepIdx + 1 >= game.rounds.length) {
+            finishGame();
+          } else {
+            setStepIdx((i) => i + 1);
+            setFeedback('idle');
+            setFeedbackText('');
+            setLocked(false);
+          }
         }
-      }, 1250);
+      );
     } else {
       setFeedback('retry');
       setFeedbackText('Belum pas, yuk hitung pelan-pelan bersama!');
@@ -307,18 +425,23 @@ export function MiniGameRunner({
 
     if (current.group === targetGroup) {
       const nextDone = [...sortDone, current.id];
-      setSortDone(nextDone);
       const groupName = targetGroup === 'A' ? game.groupA.label : game.groupB.label;
-      setFeedback('correct');
-      setFeedbackText(`${current.label} masuk ke ${groupName}!`);
-      if (!muted) {
-        playGentleChime('success');
-        speak('', `${current.label} masuk ke kelompok ${groupName}.`);
-      }
-      if (nextDone.length >= game.items.length) {
-        setLocked(true);
-        scheduleAdvance(finishGame, 900);
-      }
+      celebrateAndAdvance(
+        `${current.label} masuk ke kelompok ${groupName}.`,
+        `Benar! ${current.label} masuk ke ${groupName}!`,
+        targetGroup,
+        () => {
+          setSortDone(nextDone);
+          if (nextDone.length >= game.items.length) {
+            finishGame();
+          } else {
+            setFeedback('idle');
+            setFeedbackText('');
+            setLocked(false);
+          }
+        },
+        1300
+      );
     } else {
       setFeedback('retry');
       setFeedbackText(`Coba cek lagi, ${current.label} cocok di keranjang satunya?`);
@@ -334,23 +457,21 @@ export function MiniGameRunner({
     const p = game.puzzles[stepIdx];
     const isMatch = token.label === p.answer.label && token.color === p.answer.color;
     if (isMatch) {
-      setLocked(true);
-      setFeedback('correct');
-      setFeedbackText(`Tepat! Berikutnya ${token.label}.`);
-      if (!muted) {
-        playGentleChime('success');
-        speak(p.audioSrc, `Tepat sekali! Berikutnya ${token.label}.`);
-      }
-      scheduleAdvance(() => {
-        if (stepIdx + 1 >= game.puzzles.length) {
-          finishGame();
-        } else {
-          setStepIdx((i) => i + 1);
-          setFeedback('idle');
-          setFeedbackText('');
-          setLocked(false);
+      celebrateAndAdvance(
+        `Tepat sekali! Berikutnya ${token.label}.`,
+        `Tepat! Berikutnya ${token.label}.`,
+        `${token.label}|${token.color}`,
+        () => {
+          if (stepIdx + 1 >= game.puzzles.length) {
+            finishGame();
+          } else {
+            setStepIdx((i) => i + 1);
+            setFeedback('idle');
+            setFeedbackText('');
+            setLocked(false);
+          }
         }
-      }, 1250);
+      );
     } else {
       setFeedback('retry');
       setFeedbackText('Coba perhatikan lagi urutan polanya ya.');
@@ -382,28 +503,41 @@ export function MiniGameRunner({
       const nextMatched = [...matchedIds, first.uid, card.uid];
       setMatchedIds(nextMatched);
       setFlippedIds([]);
-      setFeedback('correct');
-      setFeedbackText(`Cocok! Pasangan ${card.pair.label}.`);
-      if (!muted) playGentleChime('success');
 
       const totalCardsAllRounds = game.pairs.length * 2;
       const roundCardIds = new Set(memoryDeck.map((c) => c.uid));
       const roundMatchedCount = nextMatched.filter((id) => roundCardIds.has(id)).length;
 
       if (nextMatched.length >= totalCardsAllRounds) {
-        setLocked(true);
-        scheduleAdvance(finishGame, 900);
+        celebrateAndAdvance(
+          `Cocok! Pasangan ${card.pair.label}.`,
+          `Cocok! Pasangan ${card.pair.label}.`,
+          card.pair.id,
+          finishGame,
+          1350
+        );
       } else if (roundMatchedCount >= memoryDeck.length) {
-        setLocked(true);
-        setFeedbackText(`Ronde ${memRound + 1} selesai! Lanjut ronde berikutnya ya.`);
-        if (!muted) speak('', 'Hebat! Ayo lanjut ke ronde berikutnya.');
-        scheduleAdvance(() => {
-          setMemRound((r) => r + 1);
-          setFlippedIds([]);
-          setFeedback('idle');
-          setFeedbackText('');
-          setLocked(false);
-        }, 1100);
+        celebrateAndAdvance(
+          `Cocok! Pasangan ${card.pair.label}. Ayo lanjut ronde berikutnya!`,
+          `Ronde ${memRound + 1} selesai! Lanjut ronde berikutnya ya.`,
+          card.pair.id,
+          () => {
+            setMemRound((r) => r + 1);
+            setFlippedIds([]);
+            setFeedback('idle');
+            setFeedbackText('');
+            setLocked(false);
+          },
+          1350
+        );
+      } else {
+        setFeedback('correct');
+        setFeedbackText(`Cocok! Pasangan ${card.pair.label}.`);
+        setFireworkBurstId((n) => n + 1);
+        if (!muted) {
+          playGentleChime('success');
+          speak('', `Cocok! Pasangan ${card.pair.label}.`);
+        }
       }
     } else {
       setLocked(true);
@@ -419,15 +553,26 @@ export function MiniGameRunner({
   };
 
   const handleActionNext = () => {
-    if (game.category !== 'action') return;
+    if (game.category !== 'action' || locked) return;
     setActionRunning(false);
     if (stepIdx + 1 >= game.steps.length) {
-      finishGame();
+      celebrateAndAdvance('Hebat sekali! Semua langkah berhasil!', 'Hebat! Semua langkah selesai!', 'action-done', finishGame, 1250);
     } else {
       const next = stepIdx + 1;
-      setStepIdx(next);
-      setActionSecLeft(game.steps[next].seconds);
-      speak(game.steps[next].audioSrc, `${game.steps[next].title}. ${game.steps[next].instruction}`);
+      celebrateAndAdvance(
+        'Hebat sekali! Yuk lanjut langkah berikutnya.',
+        'Keren! Siap ke langkah berikutnya.',
+        'action-step',
+        () => {
+          setStepIdx(next);
+          setFeedback('idle');
+          setFeedbackText('');
+          setLocked(false);
+          setActionSecLeft(game.steps[next].seconds);
+          speak(game.steps[next].audioSrc, `${game.steps[next].title}. ${game.steps[next].instruction}`);
+        },
+        1250
+      );
     }
   };
 
@@ -516,7 +661,8 @@ export function MiniGameRunner({
 
       {/* Completion State */}
       {finished ? (
-        <section className="rounded-3xl bg-white border border-[#C2E3DC] p-6 text-center space-y-4 animate-pop-in">
+        <section className="relative overflow-hidden rounded-3xl bg-white border border-[#C2E3DC] p-6 text-center space-y-4 animate-pop-in">
+          <FireworkBurst burstId={fireworkBurstId} />
           <div className="w-16 h-16 rounded-3xl bg-[#E6F4F1] text-[#2A9D8F] flex items-center justify-center mx-auto">
             <PartyPopper className="w-8 h-8" />
           </div>
@@ -546,7 +692,8 @@ export function MiniGameRunner({
           </div>
         </section>
       ) : (
-        <section className="rounded-3xl bg-white border border-[#EAE2D3] p-5 space-y-4">
+        <section className="relative overflow-hidden rounded-3xl bg-white border border-[#EAE2D3] p-5 space-y-4">
+          <FireworkBurst burstId={fireworkBurstId} />
           {/* Calm progress indicator across 10–15 items */}
           <div className="h-2 w-full rounded-full bg-[#EFE7D8] overflow-hidden">
             <div
@@ -576,27 +723,38 @@ export function MiniGameRunner({
                 </div>
                 <p className="text-[17px] font-bold text-[#264653] leading-snug">{q.prompt}</p>
                 <div className="space-y-2.5">
-                  {q.options.map((o) => (
-                    <button
-                      key={o.id}
-                      type="button"
-                      onClick={() => handleQuizPick(o.id, o.label)}
-                      className="w-full min-h-[64px] px-4 py-3 rounded-2xl bg-[#FFFDF9] hover:bg-[#E6F4F1]/60 border-2 border-[#EAE2D3] hover:border-[#2A9D8F] flex items-center justify-between gap-3 text-left transition-all active:scale-[0.98] cursor-pointer"
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-11 h-11 rounded-2xl bg-[#F7F3EB] border border-[#EFE7D8] flex items-center justify-center shrink-0">
-                          <GameElementArt
-                            label={o.label}
-                            color={o.color}
-                            objectKind={o.objectKind}
-                            size={38}
-                          />
+                  {q.options.map((o) => {
+                    const isCelebrated = celebratedKey === o.id;
+                    return (
+                      <button
+                        key={o.id}
+                        type="button"
+                        onClick={() => handleQuizPick(o.id, o.label)}
+                        className={`w-full min-h-[64px] px-4 py-3 rounded-2xl border-2 flex items-center justify-between gap-3 text-left transition-all active:scale-[0.98] cursor-pointer ${
+                          isCelebrated
+                            ? 'bg-[#E6F4F1] border-[#2A9D8F] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
+                            : 'bg-[#FFFDF9] hover:bg-[#E6F4F1]/60 border-[#EAE2D3] hover:border-[#2A9D8F]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-11 h-11 rounded-2xl bg-[#F7F3EB] border border-[#EFE7D8] flex items-center justify-center shrink-0">
+                            <GameElementArt
+                              label={o.label}
+                              color={o.color}
+                              objectKind={o.objectKind}
+                              size={38}
+                            />
+                          </div>
+                          <span className="text-[15px] font-bold text-[#264653] leading-snug">{o.label}</span>
                         </div>
-                        <span className="text-[15px] font-bold text-[#264653] leading-snug">{o.label}</span>
-                      </div>
-                      <ChevronRight className="w-4 h-4 text-[#8A9EA6] shrink-0" />
-                    </button>
-                  ))}
+                        {isCelebrated ? (
+                          <CheckCircle2 className="w-5 h-5 text-[#2A9D8F] shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4 text-[#8A9EA6] shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -623,16 +781,23 @@ export function MiniGameRunner({
                   <CountableObjects kind={r.objectKind} count={r.count} />
                 </div>
                 <div className="grid grid-cols-3 gap-2.5">
-                  {r.choices.map((val) => (
-                    <button
-                      key={val}
-                      type="button"
-                      onClick={() => handleCountPick(val)}
-                      className="h-16 rounded-2xl bg-[#E6F4F1] hover:bg-[#2A9D8F] hover:text-white text-[#264653] text-2xl font-bold tabular-nums border-2 border-[#C2E3DC] transition-all active:scale-[0.96] cursor-pointer"
-                    >
-                      {val}
-                    </button>
-                  ))}
+                  {r.choices.map((val) => {
+                    const isCelebrated = celebratedKey === String(val);
+                    return (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => handleCountPick(val)}
+                        className={`h-16 rounded-2xl text-2xl font-bold tabular-nums border-2 transition-all active:scale-[0.96] cursor-pointer ${
+                          isCelebrated
+                            ? 'bg-[#2A9D8F] text-white border-[#218075] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
+                            : 'bg-[#E6F4F1] hover:bg-[#2A9D8F] hover:text-white text-[#264653] border-[#C2E3DC]'
+                        }`}
+                      >
+                        {val}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             );
@@ -648,7 +813,13 @@ export function MiniGameRunner({
                   Tersisa {remaining.length} dari {game.items.length} benda
                 </div>
                 {current && (
-                  <div className="rounded-2xl bg-[#FFFDF9] border-2 border-[#EAE2D3] p-5 text-center space-y-2.5">
+                  <div
+                    className={`rounded-2xl border-2 p-5 text-center space-y-2.5 transition-all ${
+                      celebratedKey
+                        ? 'bg-[#E6F4F1]/60 border-[#2A9D8F] animate-gentle-bounce'
+                        : 'bg-[#FFFDF9] border-[#EAE2D3]'
+                    }`}
+                  >
                     <div className="w-16 h-16 rounded-3xl bg-[#F7F3EB] border border-[#EFE7D8] mx-auto flex items-center justify-center">
                       <GameElementArt label={current.label} color={current.color} size={50} />
                     </div>
@@ -671,7 +842,11 @@ export function MiniGameRunner({
                   <button
                     type="button"
                     onClick={() => handleSortPick('A')}
-                    className={`min-h-[84px] p-3 rounded-2xl border-2 border-transparent hover:border-[#264653]/30 text-center transition-all active:scale-[0.97] cursor-pointer ${game.groupA.bg}`}
+                    className={`min-h-[84px] p-3 rounded-2xl border-2 text-center transition-all active:scale-[0.97] cursor-pointer ${game.groupA.bg} ${
+                      celebratedKey === 'A'
+                        ? 'border-[#2A9D8F] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
+                        : 'border-transparent hover:border-[#264653]/30'
+                    }`}
                   >
                     <div className={`text-sm font-bold ${game.groupA.text}`}>{game.groupA.label}</div>
                     <div className="text-[11px] text-[#526E79] mt-0.5">{game.groupA.hint}</div>
@@ -679,7 +854,11 @@ export function MiniGameRunner({
                   <button
                     type="button"
                     onClick={() => handleSortPick('B')}
-                    className={`min-h-[84px] p-3 rounded-2xl border-2 border-transparent hover:border-[#264653]/30 text-center transition-all active:scale-[0.97] cursor-pointer ${game.groupB.bg}`}
+                    className={`min-h-[84px] p-3 rounded-2xl border-2 text-center transition-all active:scale-[0.97] cursor-pointer ${game.groupB.bg} ${
+                      celebratedKey === 'B'
+                        ? 'border-[#2A9D8F] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
+                        : 'border-transparent hover:border-[#264653]/30'
+                    }`}
                   >
                     <div className={`text-sm font-bold ${game.groupB.text}`}>{game.groupB.label}</div>
                     <div className="text-[11px] text-[#526E79] mt-0.5">{game.groupB.hint}</div>
@@ -692,6 +871,7 @@ export function MiniGameRunner({
           {/* === PATTERN ENGINE === */}
           {game.category === 'pattern' && (() => {
             const p = game.puzzles[stepIdx];
+            const isSolved = Boolean(celebratedKey);
             return (
               <div className="space-y-4">
                 <div className="flex items-center justify-between text-xs text-[#526E79]">
@@ -712,24 +892,38 @@ export function MiniGameRunner({
                       <PatternShapeSvg token={tok} size={28} />
                     </div>
                   ))}
-                  <div className="w-11 h-11 rounded-xl border-2 border-dashed border-[#2A9D8F] bg-[#E6F4F1]/60 flex items-center justify-center text-lg font-bold text-[#1E756B]">
-                    ?
+                  <div
+                    className={`w-11 h-11 rounded-xl border-2 flex items-center justify-center text-lg font-bold transition-all ${
+                      isSolved
+                        ? 'border-[#2A9D8F] bg-[#E6F4F1] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
+                        : 'border-dashed border-[#2A9D8F] bg-[#E6F4F1]/60 text-[#1E756B]'
+                    }`}
+                  >
+                    {isSolved ? <PatternShapeSvg token={p.answer} size={28} /> : '?'}
                   </div>
                 </div>
                 <div className="grid grid-cols-3 gap-2.5">
-                  {p.options.map((tok, idx) => (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => handlePatternPick(tok)}
-                      className="min-h-[82px] p-2 rounded-2xl bg-[#FFFDF9] hover:bg-[#E6F4F1] border-2 border-[#EAE2D3] hover:border-[#2A9D8F] flex flex-col items-center justify-center gap-1 active:scale-[0.96] cursor-pointer"
-                    >
-                      <PatternShapeSvg token={tok} size={32} />
-                      <span className="text-[10px] font-semibold text-[#526E79] text-center leading-tight">
-                        {tok.label}
-                      </span>
-                    </button>
-                  ))}
+                  {p.options.map((tok, idx) => {
+                    const tokKey = `${tok.label}|${tok.color}`;
+                    const isCelebrated = celebratedKey === tokKey;
+                    return (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() => handlePatternPick(tok)}
+                        className={`min-h-[82px] p-2 rounded-2xl border-2 flex flex-col items-center justify-center gap-1 active:scale-[0.96] cursor-pointer transition-all ${
+                          isCelebrated
+                            ? 'bg-[#E6F4F1] border-[#2A9D8F] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
+                            : 'bg-[#FFFDF9] hover:bg-[#E6F4F1] border-[#EAE2D3] hover:border-[#2A9D8F]'
+                        }`}
+                      >
+                        <PatternShapeSvg token={tok} size={32} />
+                        <span className="text-[10px] font-semibold text-[#526E79] text-center leading-tight">
+                          {tok.label}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             );

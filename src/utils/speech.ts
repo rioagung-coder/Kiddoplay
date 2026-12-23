@@ -2,7 +2,7 @@ export function isSpeechSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
 }
 
-export type VoicePersona = 'Kore' | 'Zephyr' | 'Puck';
+export type VoicePersona = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
 
 export interface PlayAudioOptions {
   lang?: 'id-ID' | 'en-US';
@@ -38,6 +38,7 @@ let serverCooldownUntil = 0;
 // Caches
 const missingAudioFiles = new Set<string>();
 const wavBufferCache = new Map<string, ArrayBuffer>();
+const inFlightAiBuffers = new Map<string, Promise<ArrayBuffer | null>>();
 
 export function isAiVoiceEnabled(): boolean {
   if (typeof window === 'undefined') return false;
@@ -232,19 +233,74 @@ function splitBilingualSegments(text: string, defaultLang: 'id-ID' | 'en-US'): S
   return finalSegments;
 }
 
-function pickBestVoice(lang: 'id-ID' | 'en-US'): SpeechSynthesisVoice | undefined {
+function isMalePersona(persona?: VoicePersona): boolean {
+  return persona === 'Charon' || persona === 'Fenrir' || persona === 'Puck';
+}
+
+// Prime browser voices early so Chrome/Android populates male & female voices before first tap
+if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+  try {
+    window.speechSynthesis.getVoices();
+    window.speechSynthesis.addEventListener?.('voiceschanged', () => {
+      try {
+        window.speechSynthesis.getVoices();
+      } catch {
+        // ignore
+      }
+    });
+  } catch {
+    // ignore
+  }
+}
+
+const MALE_VOICE_HINT =
+  /\b(ardi|andika|budi|dimas|bagas|male|pria|laki|man|david|guy|daniel|alex|aaron|fred|rishi|tom|ryan|mark|george|james|christopher|eric|andrew|steffan|roger|tony|davis)\b/i;
+const FEMALE_VOICE_HINT =
+  /\b(gadis|damayanti|siti|putri|female|perempuan|wanita|woman|samantha|aria|jenny|karen|moira|zira|susan|ava|allison|victoria|sonia|libby|michelle|emma|ana)\b/i;
+
+function pickBestVoice(
+  lang: 'id-ID' | 'en-US',
+  persona?: VoicePersona
+): { voice: SpeechSynthesisVoice | undefined; matchedGender: boolean } {
   const voices = window.speechSynthesis.getVoices();
   const prefix = lang === 'id-ID' ? 'id' : 'en';
-  const qualityRank = (name: string) => {
-    const lower = name.toLowerCase();
-    if (/natural|neural|wavenet|online/.test(lower)) return 4;
-    if (/google/.test(lower)) return 3;
-    if (/samantha|gadis|damayanti|aria|jenny|karen|moira/.test(lower)) return 2;
-    return 1;
+  const wantMale = isMalePersona(persona);
+  const matchingLang = voices.filter((v) => v.lang.toLowerCase().startsWith(prefix));
+
+  const scoreVoice = (v: SpeechSynthesisVoice): number => {
+    const lower = v.name.toLowerCase();
+    let score = 0;
+
+    if (/natural|neural|wavenet|online/.test(lower)) score += 40;
+    else if (/google/.test(lower)) score += 30;
+    else if (/microsoft|apple|enhanced|premium/.test(lower)) score += 20;
+    else score += 10;
+
+    const looksMale = MALE_VOICE_HINT.test(lower);
+    const looksFemale = FEMALE_VOICE_HINT.test(lower) || /google bahasa indonesia/.test(lower);
+
+    if (wantMale) {
+      if (looksMale) score += 100;
+      else if (looksFemale) score -= 35;
+    } else {
+      if (looksFemale) score += 80;
+      else if (looksMale) score -= 35;
+    }
+
+    return score;
   };
-  return voices
-    .filter((v) => v.lang.toLowerCase().startsWith(prefix))
-    .sort((a, b) => qualityRank(b.name) - qualityRank(a.name))[0];
+
+  const best = [...matchingLang].sort((a, b) => scoreVoice(b) - scoreVoice(a))[0];
+  if (!best) {
+    return { voice: undefined, matchedGender: false };
+  }
+
+  const lowerName = best.name.toLowerCase();
+  const matchedGender = wantMale
+    ? MALE_VOICE_HINT.test(lowerName)
+    : FEMALE_VOICE_HINT.test(lowerName) || /google bahasa indonesia/.test(lowerName);
+
+  return { voice: best, matchedGender };
 }
 
 function speakWithBilingualBrowserVoice(
@@ -252,7 +308,16 @@ function speakWithBilingualBrowserVoice(
   reqId: number,
   options: PlayAudioOptions
 ): void {
-  const { lang = 'id-ID', rate = 0.93, pitch = 1.04, onStart, onEnd, onError, onModeUsed } = options;
+  const {
+    lang = 'id-ID',
+    rate = 0.93,
+    pitch = 1.04,
+    voice,
+    onStart,
+    onEnd,
+    onError,
+    onModeUsed,
+  } = options;
 
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     onError?.('Peramban ini tidak mendukung suara otomatis.');
@@ -274,6 +339,7 @@ function speakWithBilingualBrowserVoice(
     onModeUsed?.('device');
     let idx = 0;
     let chunkStarted = false;
+    const wantMale = isMalePersona(voice);
 
     const speakNext = () => {
       if (reqId !== currentRequestId) return;
@@ -286,11 +352,31 @@ function speakWithBilingualBrowserVoice(
       const utterance = new SpeechSynthesisUtterance(seg.text);
       utterance.lang = seg.lang;
       const isExclaim = /!/.test(seg.text);
-      utterance.rate = seg.lang === 'en-US' ? Math.max(0.84, rate - 0.05) : rate;
-      utterance.pitch = isExclaim ? Math.min(1.18, pitch + 0.06) : pitch;
 
-      const bestVoice = pickBestVoice(seg.lang);
+      const { voice: bestVoice, matchedGender } = pickBestVoice(seg.lang, voice);
       if (bestVoice) utterance.voice = bestVoice;
+
+      // Adapt pitch & cadence when a device only has a female/unisex voice installed
+      let targetPitch = pitch;
+      let targetRate = rate;
+      if (wantMale) {
+        if (matchedGender) {
+          targetPitch = Math.max(0.92, Math.min(1.0, pitch));
+          targetRate = Math.min(rate, 0.94);
+        } else {
+          // Deepen voice clearly so Ayah stays distinct even on female-only browsers
+          targetPitch = Math.min(pitch, 0.74);
+          targetRate = Math.min(rate, 0.89);
+        }
+      } else if (voice === 'Zephyr') {
+        targetPitch = Math.max(pitch, 1.18);
+        targetRate = Math.max(rate, 1.0);
+      }
+
+      utterance.rate = seg.lang === 'en-US' ? Math.max(0.84, targetRate - 0.05) : targetRate;
+      utterance.pitch = isExclaim
+        ? Math.min(wantMale ? 1.02 : 1.28, targetPitch + 0.05)
+        : targetPitch;
 
       utterance.onstart = () => {
         if (reqId !== currentRequestId) return;
@@ -328,6 +414,93 @@ function speakWithBilingualBrowserVoice(
   }
 }
 
+function buildAiVoiceParams(
+  text: string,
+  options: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'>
+) {
+  const lang = options.lang ?? 'id-ID';
+  const voice = options.voice ?? 'Kore';
+  const quality = options.quality ?? 'expressive';
+  const defaultPersonaStyle =
+    lang === 'id-ID'
+      ? isMalePersona(voice)
+        ? 'Warm, friendly, calm Indonesian father with a natural deep male baritone voice speaking naturally and playfully to a young child, relaxed pacing, warm smile, unmistakably male voice, never flat or robotic.'
+        : voice === 'Zephyr'
+          ? 'Cheerful, bright, energetic young Indonesian older sibling telling a story playfully to a little sibling, upbeat youthful expressive voice, smiling tone, never robotic or flat.'
+          : 'Warm, cheerful, expressive Indonesian mother speaking naturally to a young child with smiling tone, clear natural pacing, and authentic native American English pronunciation whenever English words appear. Never robotic or flat.'
+      : isMalePersona(voice)
+        ? 'Warm, friendly native English father with a natural deep male voice speaking clearly and kindly to a young child, smiling tone, lively intonation, never flat or robotic.'
+        : 'Warm, cheerful native English preschool teacher speaking clearly and kindly to a young child, smiling tone, lively intonation, never flat or robotic.';
+
+  const effectiveStyle = options.style || defaultPersonaStyle;
+  const cacheKey = `${quality}|${voice}|${lang}|${effectiveStyle}|${text}`;
+  return { lang, voice, quality, effectiveStyle, cacheKey };
+}
+
+function fetchAiWavBuffer(
+  text: string,
+  options: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'>,
+  signal?: AbortSignal
+): Promise<ArrayBuffer | null> {
+  const { lang, voice, quality, effectiveStyle, cacheKey } = buildAiVoiceParams(text, options);
+  const cached = wavBufferCache.get(cacheKey);
+  if (cached) return Promise.resolve(cached);
+
+  const existing = inFlightAiBuffers.get(cacheKey);
+  if (existing) return existing;
+
+  if (Date.now() < serverCooldownUntil) {
+    return Promise.resolve(null);
+  }
+
+  const promise = (async (): Promise<ArrayBuffer | null> => {
+    try {
+      const resp = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, lang, style: effectiveStyle, voice, quality }),
+        signal,
+      });
+
+      if (resp.status === 429) {
+        serverCooldownUntil = Date.now() + SERVER_COOLDOWN_MS;
+        return null;
+      }
+      if (!resp.ok) return null;
+
+      const data = (await resp.json()) as { audioBase64?: string };
+      if (!data.audioBase64) return null;
+
+      const buffer = base64ToArrayBuffer(data.audioBase64);
+      setBounded(wavBufferCache, WAV_CACHE_MAX, cacheKey, buffer);
+      return buffer;
+    } catch {
+      return null;
+    } finally {
+      inFlightAiBuffers.delete(cacheKey);
+    }
+  })();
+
+  inFlightAiBuffers.set(cacheKey, promise);
+  return promise;
+}
+
+/**
+ * Quietly pre-warms the AI TTS buffer in memory while a child is viewing a question,
+ * so the praise voice-over starts instantaneously upon tapping the right answer.
+ */
+export function prefetchAiVoice(
+  text: string,
+  options: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'> = {}
+): void {
+  const clean = text.trim();
+  if (!clean) return;
+  if (!isAiVoiceEnabled() || Date.now() < serverCooldownUntil) return;
+  const { cacheKey } = buildAiVoiceParams(clean, options);
+  if (wavBufferCache.has(cacheKey) || inFlightAiBuffers.has(cacheKey)) return;
+  void fetchAiWavBuffer(clean, options);
+}
+
 async function playWithAiVoice(
   text: string,
   reqId: number,
@@ -336,49 +509,18 @@ async function playWithAiVoice(
 ): Promise<boolean> {
   if (Date.now() < serverCooldownUntil) return false;
 
-  const {
-    lang = 'id-ID',
-    voice = 'Kore',
-    style,
-    quality = 'expressive',
-    onLoading,
-    onStart,
-    onEnd,
-    onModeUsed,
-  } = options;
-
-  const effectiveStyle =
-    style ||
-    (lang === 'id-ID'
-      ? 'Warm, cheerful, expressive Indonesian mother speaking naturally to a young child with smiling tone, clear natural pacing, and authentic native American English pronunciation whenever English words appear. Never robotic or flat.'
-      : 'Warm, cheerful native English preschool teacher speaking clearly and kindly to a young child, smiling tone, lively intonation, never flat or robotic.');
-
-  const cacheKey = `${quality}|${voice}|${lang}|${effectiveStyle}|${text}`;
-  let rawBuffer = wavBufferCache.get(cacheKey);
+  const { onLoading, onStart, onEnd, onModeUsed } = options;
+  const { cacheKey } = buildAiVoiceParams(text, options);
+  let rawBuffer: ArrayBuffer | null | undefined = wavBufferCache.get(cacheKey);
 
   if (!rawBuffer) {
     onLoading?.();
     const controller = new AbortController();
     activeAbortController = controller;
-
-    const resp = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, lang, style: effectiveStyle, voice, quality }),
-      signal: controller.signal,
-    });
-
-    if (resp.status === 429) {
-      serverCooldownUntil = Date.now() + SERVER_COOLDOWN_MS;
-      return false;
-    }
-    if (!resp.ok) return false;
-
-    const data = (await resp.json()) as { audioBase64?: string };
-    if (!data.audioBase64) return false;
-
-    rawBuffer = base64ToArrayBuffer(data.audioBase64);
-    setBounded(wavBufferCache, WAV_CACHE_MAX, cacheKey, rawBuffer);
+    // Only attach abort signal when starting a brand-new fetch (never abort a shared prefetch)
+    const alreadyInFlight = inFlightAiBuffers.has(cacheKey);
+    rawBuffer = await fetchAiWavBuffer(text, options, alreadyInFlight ? undefined : controller.signal);
+    if (!rawBuffer) return false;
   }
 
   if (reqId !== currentRequestId) return true;

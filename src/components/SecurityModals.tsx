@@ -1,14 +1,14 @@
 import { useState, FormEvent } from 'react';
 import { Eye, EyeOff, KeyRound, LogOut, X } from 'lucide-react';
-import { DEMO_PINS } from '../utils/storage';
-
 interface ChangePinModalProps {
+  whatsappNumber: string;
   currentPin: string;
   onSaveNewPin: (newPin: string) => void;
   onClose: () => void;
 }
 
 export function ChangePinModal({
+  whatsappNumber,
   currentPin,
   onSaveNewPin,
   onClose,
@@ -17,16 +17,21 @@ export function ChangePinModal({
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [showPins, setShowPins] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const oldDigits = oldPin.replace(/\D/g, '');
     const newDigits = newPin.replace(/\D/g, '');
     const confirmDigits = confirmPin.replace(/\D/g, '');
 
-    const validOld = currentPin ? oldDigits === currentPin : DEMO_PINS.includes(oldDigits);
-    if (!validOld) {
+    if (oldDigits.length !== 6) {
+      setError('PIN lama harus terdiri dari tepat 6 digit angka.');
+      return;
+    }
+
+    if (currentPin && oldDigits !== currentPin) {
       setError('PIN lama belum cocok. Periksa kembali ya.');
       return;
     }
@@ -42,8 +47,30 @@ export function ChangePinModal({
     }
 
     setError('');
-    onSaveNewPin(newDigits);
-    onClose();
+    setIsSaving(true);
+    try {
+      const res = await fetch('/api/auth/change-pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          whatsapp: whatsappNumber,
+          oldPin: oldDigits,
+          newPin: newDigits,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setError(data?.error || 'Gagal menyimpan PIN baru ke server.');
+        return;
+      }
+
+      onSaveNewPin(newDigits);
+      onClose();
+    } catch {
+      setError('Tidak dapat terhubung ke server. Periksa koneksi internet Anda.');
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   return (
@@ -164,9 +191,10 @@ export function ChangePinModal({
             </button>
             <button
               type="submit"
-              className="flex-1 h-12 rounded-2xl bg-[#2A9D8F] hover:bg-[#218075] text-white text-sm font-bold shadow-sm shadow-[#2A9D8F]/20 cursor-pointer"
+              disabled={isSaving}
+              className="flex-1 h-12 rounded-2xl bg-[#2A9D8F] hover:bg-[#218075] disabled:opacity-70 text-white text-sm font-bold shadow-sm shadow-[#2A9D8F]/20 cursor-pointer"
             >
-              Simpan PIN Baru
+              {isSaving ? 'Menyimpan...' : 'Simpan PIN Baru'}
             </button>
           </div>
         </form>

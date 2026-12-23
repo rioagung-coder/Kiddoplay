@@ -1,6 +1,5 @@
 import { useMemo, useState, FormEvent } from 'react';
 import { Calculator, KeyRound, ShieldCheck, X } from 'lucide-react';
-import { DEMO_PINS } from '../utils/storage';
 
 interface ParentalGateModalProps {
   title: string;
@@ -33,7 +32,7 @@ export function ParentalGateModal({
     e.preventDefault();
     if (mode === 'pin') {
       const digits = pinInput.replace(/\D/g, '');
-      const isMatch = userPin ? digits === userPin : DEMO_PINS.includes(digits);
+      const isMatch = Boolean(userPin && digits === userPin);
       if (isMatch && digits.length === 6) {
         setError('');
         onSuccess();

@@ -15,7 +15,7 @@ import {
 import { ACTIVITIES, APP_IMAGES } from '../data/activities';
 import {
   CHECKOUT_PLACEHOLDER_URL,
-  DEMO_PINS,
+  formatWhatsappLocal,
   getCurriculumStyle,
   PRICE_TEXT,
   WHATSAPP_ORDER_PLACEHOLDER,
@@ -23,19 +23,18 @@ import {
 
 interface LoginGateViewProps {
   savedWhatsapp?: string;
-  savedPin?: string;
   onLoginSuccess: (whatsappNumber: string, pin: string) => void;
 }
 
 export function LoginGateView({
   savedWhatsapp = '',
-  savedPin = '',
   onLoginSuccess,
 }: LoginGateViewProps) {
-  const [waNumber, setWaNumber] = useState(savedWhatsapp);
+  const [waNumber, setWaNumber] = useState(savedWhatsapp ? formatWhatsappLocal(savedWhatsapp) : '');
   const [pin, setPin] = useState('');
   const [showPin, setShowPin] = useState(false);
   const [error, setError] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [showPurchaseInfo, setShowPurchaseInfo] = useState(false);
   const [showSampleModal, setShowSampleModal] = useState(false);
   const [heroFailed, setHeroFailed] = useState(false);
@@ -44,7 +43,7 @@ export function LoginGateView({
   const sampleActivity = ACTIVITIES[0]; // Menyendok Kacang Hijau (Montessori)
   const sampleStyle = getCurriculumStyle(sampleActivity.curriculum);
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const digitsWa = waNumber.replace(/\D/g, '');
     const digitsPin = pin.replace(/\D/g, '');
@@ -59,16 +58,31 @@ export function LoginGateView({
       return;
     }
 
-    const isValidSavedPin = Boolean(savedPin && digitsPin === savedPin);
-    const isValidDemoPin = DEMO_PINS.includes(digitsPin);
-
-    if (!isValidSavedPin && !isValidDemoPin) {
-      setError('PIN Akses belum sesuai. Untuk uji coba, gunakan PIN demo: 202601 atau 123456.');
-      return;
-    }
-
     setError('');
-    onLoginSuccess(digitsWa, digitsPin);
+    setIsSubmitting(true);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          whatsapp: digitsWa,
+          pin: digitsPin,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        setError(
+          data?.error || 'Nomor WhatsApp atau PIN Akses belum cocok. Periksa kembali ya.'
+        );
+        return;
+      }
+
+      onLoginSuccess(data.whatsapp || digitsWa, digitsPin);
+    } catch {
+      setError('Tidak dapat terhubung ke server verifikasi. Periksa koneksi internet Anda.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
@@ -178,8 +192,7 @@ export function LoginGateView({
             </button>
           </div>
           <p className="text-[11.5px] text-[#6B848E] mt-1.5">
-            PIN demo testing: <strong className="text-[#264653] tabular-nums">202601</strong> atau{' '}
-            <strong className="text-[#264653] tabular-nums">123456</strong>
+            Gunakan PIN 6 digit unik yang dikirim Admin ke nomor WhatsApp pembelian Anda.
           </p>
         </div>
 
@@ -191,10 +204,11 @@ export function LoginGateView({
 
         <button
           type="submit"
-          className="w-full h-13 rounded-2xl bg-[#2A9D8F] hover:bg-[#218075] text-white text-[15px] font-bold flex items-center justify-center gap-2 shadow-md shadow-[#2A9D8F]/25 active:scale-[0.98] transition-all cursor-pointer"
+          disabled={isSubmitting}
+          className="w-full h-13 rounded-2xl bg-[#2A9D8F] hover:bg-[#218075] disabled:opacity-70 text-white text-[15px] font-bold flex items-center justify-center gap-2 shadow-md shadow-[#2A9D8F]/25 active:scale-[0.98] transition-all cursor-pointer"
         >
           <Lock className="w-4 h-4" />
-          <span>Masuk & Buka Akses</span>
+          <span>{isSubmitting ? 'Memverifikasi...' : 'Masuk & Buka Akses'}</span>
         </button>
       </form>
 

@@ -1,14 +1,27 @@
 import 'dotenv/config';
-import express, { type Request, type Response } from 'express';
+import crypto from 'crypto';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import {
+  changeBuyerPin,
+  createBuyer,
+  deleteBuyer,
+  exportBuyersCsv,
+  listBuyers,
+  normalizeWhatsapp,
+  resetBuyerPin,
+  sanitizeSource,
+  updateBuyer,
+  verifyBuyerLogin,
+} from './server/accessRegistry.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '100kb' }));
+app.use(express.json({ limit: '200kb' }));
 
 // Lazy audio client configured with v1beta for Gemini 3.8 TTS so the server
 // always boots and binds PORT=3000 even if GEMINI_API_KEY is absent at startup.
@@ -360,8 +373,369 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
   res.status(500).json({ error: 'Gagal memproses stream suara.' });
 });
 
+// ============================================================
+// Access Control: Unique 6-digit PIN per WhatsApp Number
+// ============================================================
+
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+const DEV_FALLBACK_ADMIN_PASSWORD = 'kiddoplay-admin';
+const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+
+const adminSessions = new Map<string, number>(); // token -> expiresAtMs
+const failedAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function getAdminSecret(): { password: string; usingDefault: boolean; missingInProd: boolean } {
+  const envPass = process.env.ADMIN_PASSWORD?.trim() ?? '';
+  if (envPass) {
+    return { password: envPass, usingDefault: false, missingInProd: false };
+  }
+  if (isProd) {
+    return { password: '', usingDefault: false, missingInProd: true };
+  }
+  return { password: DEV_FALLBACK_ADMIN_PASSWORD, usingDefault: true, missingInProd: false };
+}
+
+function safeEqualText(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function getClientIp(req: Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim();
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+function getPublicAppUrl(req: Request): string {
+  if (process.env.APP_URL?.trim()) return process.env.APP_URL.trim();
+  const host = req.get('host');
+  if (!host) return '';
+  const proto = req.get('x-forwarded-proto')?.split(',')[0].trim() || req.protocol || 'http';
+  return `${proto}://${host}`;
+}
+
+function isRateLimited(bucketKey: string, maxAttempts: number): boolean {
+  const now = Date.now();
+  const entry = failedAttempts.get(bucketKey);
+  if (!entry || now > entry.resetAt) {
+    return false;
+  }
+  return entry.count >= maxAttempts;
+}
+
+function recordFailedAttempt(bucketKey: string): void {
+  const now = Date.now();
+  const entry = failedAttempts.get(bucketKey);
+  if (!entry || now > entry.resetAt) {
+    failedAttempts.set(bucketKey, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return;
+  }
+  entry.count += 1;
+}
+
+function clearFailedAttempts(bucketKey: string): void {
+  failedAttempts.delete(bucketKey);
+}
+
+function extractBearerToken(req: Request): string {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
+
+function requireAdmin(req: Request, res: Response, next: NextFunction): void {
+  const token = extractBearerToken(req);
+  const expiresAt = token ? adminSessions.get(token) : undefined;
+  if (!token || !expiresAt || Date.now() > expiresAt) {
+    if (token) adminSessions.delete(token);
+    res.status(401).json({ error: 'Sesi admin tidak valid atau sudah berakhir. Silakan masuk ulang.' });
+    return;
+  }
+  next();
+}
+
+// Public buyer login (validates unique PIN bound to normalized WhatsApp number)
+app.post('/api/auth/login', (req: Request, res: Response) => {
+  const rawWhatsapp = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '';
+  const rawPin = typeof req.body?.pin === 'string' ? req.body.pin : String(req.body?.pin ?? '');
+  const bucketKey = `buyer:${getClientIp(req)}:${normalizeWhatsapp(rawWhatsapp) || 'empty'}`;
+
+  if (isRateLimited(bucketKey, 8)) {
+    res.status(429).json({
+      code: 'RATE_LIMITED',
+      error: 'Terlalu banyak percobaan gagal. Tunggu 10 menit lalu coba lagi ya.',
+    });
+    return;
+  }
+
+  const result = verifyBuyerLogin(rawWhatsapp, rawPin);
+  if (!result.ok) {
+    if (result.code === 'WRONG_PIN' || result.code === 'NOT_REGISTERED') {
+      recordFailedAttempt(bucketKey);
+    }
+    res.status(result.status).json({ code: result.code, error: result.error });
+    return;
+  }
+
+  clearFailedAttempts(bucketKey);
+  res.json({
+    ok: true,
+    whatsapp: result.whatsapp,
+    isDemoAdmin: Boolean(result.isDemoAdmin),
+    buyerName: result.buyerName ?? '',
+  });
+});
+
+// Public PIN change for registered buyers (syncs to server registry)
+app.post('/api/auth/change-pin', (req: Request, res: Response) => {
+  const rawWhatsapp = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '';
+  const rawOldPin = typeof req.body?.oldPin === 'string' ? req.body.oldPin : '';
+  const rawNewPin = typeof req.body?.newPin === 'string' ? req.body.newPin : '';
+
+  const result = changeBuyerPin(rawWhatsapp, rawOldPin, rawNewPin);
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error, isDemoAdmin: Boolean(result.isDemoAdmin) });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// Admin authentication
+app.post('/api/admin/login', (req: Request, res: Response) => {
+  const bucketKey = `admin:${getClientIp(req)}`;
+  if (isRateLimited(bucketKey, 6)) {
+    res.status(429).json({
+      error: 'Terlalu banyak percobaan login admin. Tunggu 10 menit lalu coba lagi.',
+    });
+    return;
+  }
+
+  const secret = getAdminSecret();
+  if (secret.missingInProd) {
+    res.status(503).json({
+      error: 'ADMIN_PASSWORD belum diatur di environment server production.',
+    });
+    return;
+  }
+
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!password || !safeEqualText(password, secret.password)) {
+    recordFailedAttempt(bucketKey);
+    res.status(401).json({ error: 'Password admin salah.' });
+    return;
+  }
+
+  clearFailedAttempts(bucketKey);
+  const token = crypto.randomBytes(24).toString('hex');
+  const expiresAt = Date.now() + ADMIN_SESSION_TTL_MS;
+  adminSessions.set(token, expiresAt);
+
+  res.json({
+    ok: true,
+    token,
+    expiresAt: new Date(expiresAt).toISOString(),
+    usingDefaultPassword: secret.usingDefault,
+  });
+});
+
+app.post('/api/admin/logout', (req: Request, res: Response) => {
+  const token = extractBearerToken(req);
+  if (token) adminSessions.delete(token);
+  res.json({ ok: true });
+});
+
+// Admin buyer management APIs
+app.get('/api/admin/buyers', requireAdmin, (req: Request, res: Response) => {
+  const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+  const source = typeof req.query.source === 'string' ? req.query.source : undefined;
+  const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+  res.json(listBuyers({ q, source, status }));
+});
+
+app.get('/api/admin/buyers/export.csv', requireAdmin, (_req: Request, res: Response) => {
+  const csv = exportBuyersCsv();
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="kiddoplay-buyers.csv"');
+  res.send(csv);
+});
+
+app.post('/api/admin/buyers', requireAdmin, (req: Request, res: Response) => {
+  const appUrl =
+    typeof req.body?.appUrl === 'string' && req.body.appUrl.trim()
+      ? req.body.appUrl.trim()
+      : getPublicAppUrl(req);
+
+  const result = createBuyer({
+    whatsapp: typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '',
+    name: typeof req.body?.name === 'string' ? req.body.name : '',
+    source: sanitizeSource(req.body?.source, 'meta_ads'),
+    customPin: typeof req.body?.customPin === 'string' ? req.body.customPin : undefined,
+    note: typeof req.body?.note === 'string' ? req.body.note : '',
+    appUrl,
+  });
+
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  res.status(201).json({
+    ok: true,
+    buyer: result.buyer,
+    generatedPin: result.generatedPin,
+    waMessage: result.waMessage,
+    waLink: result.waLink,
+  });
+});
+
+app.post('/api/admin/buyers/bulk', requireAdmin, (req: Request, res: Response) => {
+  const rawLines = typeof req.body?.lines === 'string' ? req.body.lines : '';
+  const defaultSource = sanitizeSource(req.body?.source, 'meta_ads');
+  const appUrl =
+    typeof req.body?.appUrl === 'string' && req.body.appUrl.trim()
+      ? req.body.appUrl.trim()
+      : getPublicAppUrl(req);
+
+  const lines: string[] = rawLines
+    .split(/\r?\n/)
+    .map((line: string) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length === 0) {
+    res.status(400).json({ error: 'Masukkan minimal 1 baris nomor WhatsApp.' });
+    return;
+  }
+  if (lines.length > 200) {
+    res.status(400).json({ error: 'Maksimal 200 baris per sekali proses batch.' });
+    return;
+  }
+
+  const created: Array<{
+    whatsapp: string;
+    name: string;
+    source: string;
+    generatedPin: string;
+    waMessage: string;
+    waLink: string;
+  }> = [];
+  const failed: Array<{ line: string; error: string }> = [];
+
+  for (const line of lines) {
+    // Support formats: "0812xxx", "0812xxx, Nama Ibu", "0812xxx | Nama Ibu | meta_ads"
+    const parts = line.split(/[|,;\t]/).map((p: string) => p.trim());
+    const whatsapp = parts[0] || '';
+    const name = parts[1] || '';
+    const source = parts[2] ? sanitizeSource(parts[2], defaultSource) : defaultSource;
+
+    const result = createBuyer({ whatsapp, name, source, appUrl });
+    if (result.ok && result.buyer && result.generatedPin && result.waMessage && result.waLink) {
+      created.push({
+        whatsapp: result.buyer.whatsapp,
+        name: result.buyer.name,
+        source: result.buyer.source,
+        generatedPin: result.generatedPin,
+        waMessage: result.waMessage,
+        waLink: result.waLink,
+      });
+    } else {
+      failed.push({ line, error: result.error || 'Gagal menambahkan nomor.' });
+    }
+  }
+
+  res.json({ ok: true, created, failed });
+});
+
+app.post('/api/admin/buyers/:whatsapp/reset-pin', requireAdmin, (req: Request, res: Response) => {
+  const appUrl =
+    typeof req.body?.appUrl === 'string' && req.body.appUrl.trim()
+      ? req.body.appUrl.trim()
+      : getPublicAppUrl(req);
+
+  const result = resetBuyerPin(req.params.whatsapp, {
+    customPin: typeof req.body?.customPin === 'string' ? req.body.customPin : undefined,
+    appUrl,
+  });
+
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    buyer: result.buyer,
+    generatedPin: result.generatedPin,
+    waMessage: result.waMessage,
+    waLink: result.waLink,
+  });
+});
+
+app.patch('/api/admin/buyers/:whatsapp', requireAdmin, (req: Request, res: Response) => {
+  const result = updateBuyer(req.params.whatsapp, {
+    name: req.body?.name,
+    source: req.body?.source,
+    status: req.body?.status,
+    note: req.body?.note,
+  });
+
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  res.json({ ok: true, buyer: result.buyer });
+});
+
+app.delete('/api/admin/buyers/:whatsapp', requireAdmin, (req: Request, res: Response) => {
+  const result = deleteBuyer(req.params.whatsapp);
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// Optional webhook endpoint for automated order fulfillment (Lynk.id / Mayar / Make / Zapier)
+app.post('/api/webhook/order', (req: Request, res: Response) => {
+  const configuredSecret = process.env.WEBHOOK_SECRET?.trim() ?? '';
+  if (!configuredSecret) {
+    res.status(503).json({ error: 'WEBHOOK_SECRET belum dikonfigurasi di server.' });
+    return;
+  }
+  const providedSecret = String(req.headers['x-webhook-secret'] ?? '').trim();
+  if (!providedSecret || !safeEqualText(providedSecret, configuredSecret)) {
+    res.status(401).json({ error: 'Webhook secret tidak valid.' });
+    return;
+  }
+
+  const rawWa = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '';
+  const name = typeof req.body?.name === 'string' ? req.body.name : '';
+  const note = typeof req.body?.orderId === 'string' ? `Order: ${req.body.orderId}` : '';
+  const source = sanitizeSource(req.body?.source, 'webhook');
+  const appUrl = getPublicAppUrl(req);
+
+  const result = createBuyer({ whatsapp: rawWa, name, source, note, appUrl });
+  if (!result.ok) {
+    res.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  res.status(201).json({
+    ok: true,
+    whatsapp: result.buyer?.whatsapp,
+    pin: result.generatedPin,
+    waMessage: result.waMessage,
+    waLink: result.waLink,
+  });
+});
 
 async function startServer() {
   const audioDir = isProd

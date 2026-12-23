@@ -2,7 +2,6 @@ import { AppState, ArenaTimeLimit, CurriculumType } from '../types';
 
 export const STORAGE_KEY = 'kiddo_play_state_v1';
 export const DEMO_ACCESS_CODE = 'KIDDOPLAY2026';
-export const DEMO_PINS = ['202601', '123456'];
 export const PRICE_TEXT = 'Rp 99.000';
 export const FREE_DAYS_LIMIT = 3;
 
@@ -67,6 +66,14 @@ export function maskWhatsappNumber(raw: string): string {
   const tail = digits.slice(-2);
   const middleLen = Math.max(3, digits.length - 6);
   return `${head}${'•'.repeat(middleLen)}${tail}`;
+}
+
+export function formatWhatsappLocal(raw: string): string {
+  const digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('62')) {
+    return `0${digits.slice(2)}`;
+  }
+  return digits;
 }
 
 export function getTodayIso(): string {

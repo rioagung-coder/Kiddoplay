@@ -22,6 +22,7 @@ import { ConfirmResetModal, ProfileModal } from './components/ProfileModal';
 import { ChangePinModal, ConfirmLogoutModal } from './components/SecurityModals';
 import { PaywallSheet } from './components/PaywallSheet';
 import { ParentalGateModal } from './components/ParentalGateModal';
+import { AdminPanelView } from './components/AdminPanelView';
 
 const PRAISE_MESSAGES = [
   'Keren! Waktu main tanpa layar bertambah.',
@@ -293,13 +294,16 @@ export default function App() {
         }
     : null;
 
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
+    return <AdminPanelView />;
+  }
+
   return (
     <div className="min-h-screen w-full flex justify-center">
       <div className="w-full max-w-md min-h-screen md:min-h-[calc(100vh-3rem)] md:my-6 bg-[#FFFDF9] md:rounded-[2rem] md:shadow-[0_24px_60px_-20px_rgba(38,70,83,0.18)] md:border md:border-[#EAE2D3] relative overflow-x-clip">
         {!state.isPremium ? (
           <LoginGateView
             savedWhatsapp={state.whatsappNumber}
-            savedPin={state.userPin}
             onLoginSuccess={handleLoginSuccess}
           />
         ) : !state.profile ? (
@@ -412,6 +416,7 @@ export default function App() {
 
         {showChangePinModal && (
           <ChangePinModal
+            whatsappNumber={state.whatsappNumber}
             currentPin={state.userPin}
             onSaveNewPin={handleSaveNewPin}
             onClose={() => setShowChangePinModal(false)}

@@ -184,12 +184,12 @@ export function ChildDevChatDrawer({
     }
   }, [messages, isStreaming]);
 
-  // Scroll to bottom when messages change or drawer opens
+  // Scroll to bottom when messages change, or stay at top on welcome screen
   useEffect(() => {
     if (!isOpen) return;
     const el = scrollRef.current;
     if (el) {
-      el.scrollTop = el.scrollHeight;
+      el.scrollTop = messages.length > 0 ? el.scrollHeight : 0;
     }
   }, [messages, isOpen, isStreaming, errorText]);
 

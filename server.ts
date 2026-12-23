@@ -27,11 +27,15 @@ app.use(express.json({ limit: '200kb' }));
 // Lazy audio client configured with v1beta for Gemini 3.8 TTS so the server
 // always boots and binds PORT=3000 even if GEMINI_API_KEY is absent at startup.
 // Disable SDK retries so Free Tier daily quota (429) fails fast & falls over cleanly.
+function getGeminiApiKey(): string {
+  return process.env.GOOGLE_GEMINI_API_KEY?.trim() || process.env.GEMINI_API_KEY?.trim() || '';
+}
+
 let cachedAudioAi: GoogleGenAI | null = null;
 function getAudioAi(): GoogleGenAI {
   if (!cachedAudioAi) {
     cachedAudioAi = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey: getGeminiApiKey(),
       apiVersion: 'v1beta',
       httpOptions: {
         headers: {
@@ -160,7 +164,7 @@ app.post('/api/tts', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Teks suara terlalu panjang.' });
       return;
     }
-    if (!process.env.GEMINI_API_KEY) {
+    if (!getGeminiApiKey()) {
       res.status(503).json({ error: 'API key suara belum dikonfigurasi di server.' });
       return;
     }
@@ -287,7 +291,7 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
     res.status(400).json({ error: 'Teks suara terlalu panjang.' });
     return;
   }
-  if (!process.env.GEMINI_API_KEY) {
+  if (!getGeminiApiKey()) {
     res.status(503).json({ error: 'API key suara belum dikonfigurasi di server.' });
     return;
   }
@@ -409,7 +413,7 @@ let cachedChatAi: GoogleGenAI | null = null;
 function getChatAi(): GoogleGenAI {
   if (!cachedChatAi) {
     cachedChatAi = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY?.trim(),
+      apiKey: getGeminiApiKey(),
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -563,7 +567,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     return;
   }
 
-  if (!process.env.GEMINI_API_KEY?.trim()) {
+  if (!getGeminiApiKey()) {
     res.status(503).json({
       code: 'MISSING_API_KEY',
       error: 'GEMINI_API_KEY belum dikonfigurasi di server.',

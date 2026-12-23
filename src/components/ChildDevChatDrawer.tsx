@@ -224,7 +224,7 @@ export function ChildDevChatDrawer({
     stopSpeech();
     setIsOpen(true);
     window.setTimeout(() => {
-      textareaRef.current?.focus();
+      textareaRef.current?.focus({ preventScroll: true });
     }, 180);
   };
 

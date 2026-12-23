@@ -409,7 +409,7 @@ let cachedChatAi: GoogleGenAI | null = null;
 function getChatAi(): GoogleGenAI {
   if (!cachedChatAi) {
     cachedChatAi = new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+      apiKey: process.env.GEMINI_API_KEY?.trim(),
       httpOptions: {
         headers: {
           'User-Agent': 'aistudio-build',
@@ -698,7 +698,17 @@ app.post('/api/chat', async (req: Request, res: Response) => {
     return;
   }
 
-  console.error('Gemini chat failed:', (lastErr as Error)?.message ?? lastErr);
+  const errMsg = (lastErr as Error)?.message ?? String(lastErr ?? '');
+  if (/API_KEY_INVALID|API key not valid/i.test(errMsg)) {
+    res.status(503).json({
+      code: 'INVALID_API_KEY',
+      error:
+        'API key Gemini tidak valid atau belum aktif. Pastikan menggunakan API key dari Google AI Studio tanpa tanda kutip atau spasi tambahan.',
+    });
+    return;
+  }
+
+  console.error('Gemini chat failed:', errMsg);
   res.status(500).json({
     error: 'Maaf, Asisten AI sedang mengalami kendala. Silakan coba lagi sebentar lagi.',
   });

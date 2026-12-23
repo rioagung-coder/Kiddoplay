@@ -428,9 +428,9 @@ function getChatAi(): GoogleGenAI {
 }
 
 const DEFAULT_CHAT_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-flash-latest',
-  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3.5-flash',
 ] as const;
 
 const chatModelCooldownUntil = new Map<string, number>();
@@ -607,7 +607,7 @@ app.post('/api/chat', async (req: Request, res: Response) => {
           config: {
             systemInstruction,
             temperature: 0.7,
-            maxOutputTokens: 900,
+            maxOutputTokens: 1200,
           },
         });
 

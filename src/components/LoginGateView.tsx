@@ -192,7 +192,7 @@ export function LoginGateView({
             </button>
           </div>
           <p className="text-[11.5px] text-[#6B848E] mt-1.5">
-            Gunakan PIN 6 digit unik yang dikirim Admin ke nomor WhatsApp pembelian Anda.
+            Masukkan PIN Akses 6 digit Anda untuk membuka akses Kiddo Play.
           </p>
         </div>
 

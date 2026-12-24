@@ -58,6 +58,7 @@ const DEFAULT_REGISTRY_PATH = path.resolve(__dirname, '..', 'data', 'access-regi
 const DEFAULT_SUPABASE_TABLE = 'kiddoplay_buyers';
 const DEFAULT_ADMIN_DEMO_WA = '6281225562268';
 const DEFAULT_DEMO_PINS = ['202601', '123456'];
+const DEFAULT_UNIVERSAL_PIN = '112233';
 
 export const ALLOWED_SOURCES = new Set<BuyerSource>([
   'meta_ads',
@@ -394,6 +395,17 @@ export function getDemoPins(): string[] {
   return parsed.length > 0 ? parsed : DEFAULT_DEMO_PINS;
 }
 
+export function getUniversalPin(): string {
+  const raw = process.env.UNIVERSAL_PIN;
+  if (raw === undefined) return DEFAULT_UNIVERSAL_PIN;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'off' || trimmed === 'none' || trimmed === 'false') {
+    return '';
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  return digits.length === 6 ? digits : '';
+}
+
 export function sanitizeSource(raw: unknown, fallback: BuyerSource = 'manual'): BuyerSource {
   if (typeof raw === 'string' && ALLOWED_SOURCES.has(raw as BuyerSource)) {
     return raw as BuyerSource;
@@ -417,13 +429,20 @@ const DISALLOWED_GENERATED_PINS = new Set([
   '777777',
   '888888',
   '999999',
+  '112233',
   '123456',
   '654321',
   '202601',
 ]);
 
 export function generateUniquePin(existingPinsToAvoid: string[] = []): string {
-  const blocked = new Set([...DISALLOWED_GENERATED_PINS, ...getDemoPins(), ...existingPinsToAvoid]);
+  const universalPin = getUniversalPin();
+  const blocked = new Set([
+    ...DISALLOWED_GENERATED_PINS,
+    ...getDemoPins(),
+    ...(universalPin ? [universalPin] : []),
+    ...existingPinsToAvoid,
+  ]);
   for (let i = 0; i < 40; i++) {
     const candidate = String(crypto.randomInt(100000, 1000000));
     if (!blocked.has(candidate)) {
@@ -505,6 +524,7 @@ export interface LoginVerificationResult {
   error?: string;
   whatsapp?: string;
   isDemoAdmin?: boolean;
+  isUniversalPin?: boolean;
   buyerName?: string;
 }
 
@@ -556,9 +576,31 @@ export async function verifyBuyerLogin(
         status: 200,
         whatsapp,
         isDemoAdmin: false,
+        isUniversalPin: false,
         buyerName: existing.name || undefined,
       };
     }
+  }
+
+  // Universal PIN lets any valid non-blocked WhatsApp number log in.
+  const universalPin = getUniversalPin();
+  if (universalPin && pin === universalPin) {
+    if (existing) {
+      const now = new Date().toISOString();
+      await patchBuyerRecord(whatsapp, {
+        lastLoginAt: now,
+        loginCount: (existing.loginCount || 0) + 1,
+        updatedAt: now,
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      whatsapp,
+      isDemoAdmin: false,
+      isUniversalPin: true,
+      buyerName: existing?.name || undefined,
+    };
   }
 
   // Demo PINs are strictly restricted to the admin demo WhatsApp number.
@@ -569,6 +611,7 @@ export async function verifyBuyerLogin(
       status: 200,
       whatsapp,
       isDemoAdmin: true,
+      isUniversalPin: false,
       buyerName: 'Admin Demo',
     };
   }
@@ -579,7 +622,7 @@ export async function verifyBuyerLogin(
       status: 401,
       code: 'NOT_REGISTERED',
       error:
-        'Nomor WhatsApp belum terdaftar. Pastikan memakai nomor saat pembelian atau hubungi Admin untuk aktivasi PIN.',
+        'Nomor WhatsApp atau PIN Akses belum sesuai. Periksa kembali PIN Anda atau hubungi Admin.',
     };
   }
 

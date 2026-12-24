@@ -909,6 +909,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       ok: true,
       whatsapp: result.whatsapp,
       isDemoAdmin: Boolean(result.isDemoAdmin),
+      isUniversalPin: Boolean(result.isUniversalPin),
       buyerName: result.buyerName ?? '',
     });
   } catch (err) {

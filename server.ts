@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -23,6 +24,35 @@ const __dirname = path.dirname(__filename);
 
 const app = express();
 app.use(express.json({ limit: '200kb' }));
+
+// Return clean JSON errors for malformed or oversized JSON request bodies
+app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (err && typeof err === 'object') {
+    const bodyErr = err as { status?: number; statusCode?: number; type?: string };
+    const status = bodyErr.status ?? bodyErr.statusCode;
+    if (bodyErr.type === 'entity.too.large' || status === 413) {
+      res.status(413).json({ error: 'Ukuran payload request terlalu besar (maksimal 200KB).' });
+      return;
+    }
+    if (err instanceof SyntaxError && (status === 400 || bodyErr.type === 'entity.parse.failed')) {
+      res.status(400).json({ error: 'Format JSON pada request tidak valid.' });
+      return;
+    }
+  }
+  next(err);
+});
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  const storage = getStorageInfo();
+  res.json({
+    ok: true,
+    status: 'healthy',
+    storage: storage.mode,
+    persistentStorage: storage.persistent,
+    geminiConfigured: Boolean(getGeminiApiKey()),
+    uptimeSeconds: Math.floor(process.uptime()),
+  });
+});
 
 // Lazy audio client configured with v1beta for Gemini 3.8 TTS so the server
 // always boots and binds PORT=3000 even if GEMINI_API_KEY is absent at startup.
@@ -236,9 +266,13 @@ app.post('/api/tts', async (req: Request, res: Response) => {
           return entry;
         } catch (err) {
           lastErr = err;
-          if (getStatus(err) === 429) {
+          const status = getStatus(err);
+          if (status === 429) {
             sawRateLimit = true;
             markRateLimited(model);
+            continue;
+          }
+          if (status === 404 || status === 503) {
             continue;
           }
           throw err;
@@ -262,11 +296,19 @@ app.post('/api/tts', async (req: Request, res: Response) => {
     }
   } catch (err: unknown) {
     const status = getStatus(err);
-    console.error('TTS error:', status ?? '', (err as Error)?.message ?? err);
+    const errMsg = (err as Error)?.message ?? String(err ?? '');
+    console.error('TTS error:', status ?? '', errMsg);
     if (status === 429) {
       res.status(429).json({
         code: 'RATE_LIMIT',
         error: 'Kuota suara AI harian sementara penuh. Memutar suara perangkat.',
+      });
+      return;
+    }
+    if (/API_KEY_INVALID|API key not valid/i.test(errMsg)) {
+      res.status(503).json({
+        code: 'INVALID_API_KEY',
+        error: 'API key suara Gemini tidak valid atau belum aktif.',
       });
       return;
     }
@@ -318,8 +360,10 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
   }
 
   let aborted = false;
-  req.on('close', () => {
-    aborted = true;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      aborted = true;
+    }
   });
 
   let lastErr: unknown;
@@ -347,29 +391,39 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
         { maxRetries: 0 }
       );
 
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader('X-Audio-Format', 'pcm-s16le-24000');
-      res.setHeader('X-TTS-Model', model);
-      res.setHeader('Cache-Control', 'no-cache');
-      res.flushHeaders();
-
+      let headersFlushed = false;
       const chunks: Buffer[] = [];
       for await (const event of stream) {
         if (aborted) break;
         if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
           const chunk = Buffer.from(event.delta.data, 'base64');
           if (chunk.length > 0) {
+            if (!headersFlushed) {
+              res.setHeader('Content-Type', 'application/octet-stream');
+              res.setHeader('X-Audio-Format', 'pcm-s16le-24000');
+              res.setHeader('X-TTS-Model', model);
+              res.setHeader('Cache-Control', 'no-cache');
+              res.flushHeaders();
+              headersFlushed = true;
+            }
             chunks.push(chunk);
             res.write(chunk);
           }
         }
       }
 
-      if (!aborted && chunks.length > 0) {
-        const full = Buffer.concat(chunks);
-        if (full.length <= 2_800_000) {
-          setBounded(pcmCache, PCM_CACHE_MAX, cacheKey, { buffer: full, model });
-        }
+      if (aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      if (!headersFlushed || chunks.length === 0) {
+        throw new Error(`Empty audio stream from ${model}`);
+      }
+
+      const full = Buffer.concat(chunks);
+      if (full.length <= 2_800_000) {
+        setBounded(pcmCache, PCM_CACHE_MAX, cacheKey, { buffer: full, model });
       }
 
       if (!res.writableEnded) {
@@ -389,8 +443,10 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
         markRateLimited(model);
         continue;
       }
-      res.status(500).json({ error: 'Gagal memproses stream suara.' });
-      return;
+      if (status === 404 || status === 503) {
+        continue;
+      }
+      break;
     }
   }
 
@@ -401,7 +457,15 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
     });
     return;
   }
-  console.error('TTS stream failed:', (lastErr as Error)?.message ?? lastErr);
+  const errMsg = (lastErr as Error)?.message ?? String(lastErr ?? '');
+  if (/API_KEY_INVALID|API key not valid/i.test(errMsg)) {
+    res.status(503).json({
+      code: 'INVALID_API_KEY',
+      error: 'API key suara Gemini tidak valid atau belum aktif.',
+    });
+    return;
+  }
+  console.error('TTS stream failed:', errMsg);
   res.status(500).json({ error: 'Gagal memproses stream suara.' });
 });
 
@@ -857,13 +921,26 @@ app.post('/api/auth/change-pin', async (req: Request, res: Response) => {
   const rawWhatsapp = typeof req.body?.whatsapp === 'string' ? req.body.whatsapp : '';
   const rawOldPin = typeof req.body?.oldPin === 'string' ? req.body.oldPin : '';
   const rawNewPin = typeof req.body?.newPin === 'string' ? req.body.newPin : '';
+  const bucketKey = `change-pin:${getClientIp(req)}:${normalizeWhatsapp(rawWhatsapp) || 'empty'}`;
+
+  if (isRateLimited(bucketKey, 8)) {
+    res.status(429).json({
+      code: 'RATE_LIMITED',
+      error: 'Terlalu banyak percobaan gagal. Tunggu 10 menit lalu coba lagi ya.',
+    });
+    return;
+  }
 
   try {
     const result = await changeBuyerPin(rawWhatsapp, rawOldPin, rawNewPin);
     if (!result.ok) {
+      if (result.status === 401 || result.status === 404) {
+        recordFailedAttempt(bucketKey);
+      }
       res.status(result.status).json({ error: result.error, isDemoAdmin: Boolean(result.isDemoAdmin) });
       return;
     }
+    clearFailedAttempts(bucketKey);
     res.json({ ok: true });
   } catch (err) {
     handleStorageError(res, 'Change PIN storage error', err);
@@ -1132,6 +1209,28 @@ app.post('/api/webhook/order', async (req: Request, res: Response) => {
   }
 });
 
+function sweepExpiredMemoryState(): void {
+  const now = Date.now();
+  for (const [token, expiresAt] of adminSessions) {
+    if (now > expiresAt) adminSessions.delete(token);
+  }
+  for (const [key, entry] of failedAttempts) {
+    if (now > entry.resetAt) failedAttempts.delete(key);
+  }
+  for (const [ip, bucket] of chatIpBuckets) {
+    if (now > bucket.resetAt) chatIpBuckets.delete(ip);
+  }
+  for (const [model, until] of modelCooldownUntil) {
+    if (now >= until) modelCooldownUntil.delete(model);
+  }
+  for (const [model, until] of chatModelCooldownUntil) {
+    if (now >= until) chatModelCooldownUntil.delete(model);
+  }
+}
+
+const cleanupTimer = setInterval(sweepExpiredMemoryState, 15 * 60 * 1000);
+cleanupTimer.unref();
+
 async function startServer() {
   const audioDir = isProd
     ? path.resolve(__dirname, 'dist', 'audio')
@@ -1144,6 +1243,11 @@ async function startServer() {
     res.status(404).end();
   });
 
+  // Return clean JSON 404 for unknown /api/* routes instead of falling through to SPA index.html
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1153,9 +1257,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    if (!fs.existsSync(indexHtmlPath)) {
+      console.warn(
+        `WARNING: Production bundle missing at ${indexHtmlPath}. Run "npm run build" before starting in production.`
+      );
+    }
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!fs.existsSync(indexHtmlPath)) {
+        res.status(503).json({
+          error: 'Frontend bundle belum dibangun (dist/index.html tidak ditemukan).',
+        });
+        return;
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 

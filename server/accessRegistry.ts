@@ -155,6 +155,7 @@ async function supabaseFetch<T>(
     method: options.method || 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: AbortSignal.timeout(10_000),
   });
 
   const text = await res.text();
@@ -808,6 +809,9 @@ export async function resetBuyerPin(
   waLink?: string;
 }> {
   const whatsapp = normalizeWhatsapp(rawWhatsapp);
+  if (!isValidWhatsapp(whatsapp)) {
+    return { ok: false, status: 400, error: 'Nomor WhatsApp tidak valid.' };
+  }
   const customPinDigits = sanitizePin(options?.customPin);
   if (options?.customPin && customPinDigits.length !== 6) {
     return { ok: false, status: 400, error: 'PIN baru harus tepat 6 digit angka.' };
@@ -853,6 +857,9 @@ export async function updateBuyer(
   }
 ): Promise<{ ok: boolean; status: number; error?: string; buyer?: PublicBuyerRecord }> {
   const whatsapp = normalizeWhatsapp(rawWhatsapp);
+  if (!isValidWhatsapp(whatsapp)) {
+    return { ok: false, status: 400, error: 'Nomor WhatsApp tidak valid.' };
+  }
   const cleanPatch: Partial<BuyerRecord> = {
     updatedAt: new Date().toISOString(),
   };
@@ -882,6 +889,9 @@ export async function deleteBuyer(
   rawWhatsapp: string
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const whatsapp = normalizeWhatsapp(rawWhatsapp);
+  if (!isValidWhatsapp(whatsapp)) {
+    return { ok: false, status: 400, error: 'Nomor WhatsApp tidak valid.' };
+  }
   const removed = await removeBuyerRecord(whatsapp);
   if (!removed) {
     return { ok: false, status: 404, error: 'Pembeli tidak ditemukan.' };

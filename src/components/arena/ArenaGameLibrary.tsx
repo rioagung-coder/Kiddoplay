@@ -18,6 +18,7 @@ import { getArenaGameImage } from '../../data/arenaGameImages';
 interface ArenaGameLibraryProps {
   completedIds: string[];
   onSelectGame: (game: ArenaGame) => void;
+  onPrewarmGame?: (game: ArenaGame) => void;
 }
 
 const CAT_ICON = {
@@ -48,7 +49,11 @@ function getGameCountLabel(game: ArenaGame): string {
   }
 }
 
-export function ArenaGameLibrary({ completedIds, onSelectGame }: ArenaGameLibraryProps) {
+export function ArenaGameLibrary({
+  completedIds,
+  onSelectGame,
+  onPrewarmGame,
+}: ArenaGameLibraryProps) {
   const [category, setCategory] = useState<'all' | ArenaGameCategory>('all');
   const [curriculum, setCurriculum] = useState<'all' | CurriculumType>('all');
   const [query, setQuery] = useState('');
@@ -194,6 +199,7 @@ export function ArenaGameLibrary({ completedIds, onSelectGame }: ArenaGameLibrar
                 <button
                   key={game.id}
                   type="button"
+                  onPointerDown={() => onPrewarmGame?.(game)}
                   onClick={() => onSelectGame(game)}
                   className={`overflow-hidden rounded-3xl border text-left flex flex-col transition-all active:scale-[0.97] cursor-pointer ${
                     done

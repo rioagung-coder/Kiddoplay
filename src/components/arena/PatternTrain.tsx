@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, RotateCcw, Volume2 } from 'lucide-react';
-import { playGentleChime, prefetchAiVoice, speakText, stopSpeech } from '../../utils/speech';
+import { playGentleChime, queuePrefetchAiVoices, speakText, stopSpeech } from '../../utils/speech';
 import { FireworkBurst } from './FireworkBurst';
 
 interface PatternToken {
@@ -72,8 +72,10 @@ export function PatternTrain() {
   const [solved, setSolved] = useState(0);
   const [status, setStatus] = useState<'idle' | 'correct' | 'retry'>('idle');
   const [fireworkBurstId, setFireworkBurstId] = useState(0);
+  const [resetSeed, setResetSeed] = useState(0);
 
   const timersRef = useRef<number[]>([]);
+  const lastSpokenKeyRef = useRef<string | null>(null);
   const clearTimers = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
     timersRef.current = [];
@@ -82,12 +84,21 @@ export function PatternTrain() {
   const round = ROUNDS[roundIdx];
 
   useEffect(() => {
-    prefetchAiVoice(`Betul sekali! Berikutnya adalah ${round.answer.label}.`, {
-      lang: 'id-ID',
-      voice: 'Kore',
-      quality: 'expressive',
-    });
-  }, [round]);
+    const key = `pat|r${resetSeed}|${roundIdx}`;
+    if (lastSpokenKeyRef.current !== key) {
+      lastSpokenKeyRef.current = key;
+      const names = round.sequence.map((t) => t.label).join(', ');
+      speakText(`Lihat polanya ya: ${names}, lalu apa berikutnya?`, { lang: 'id-ID' });
+    }
+
+    const nextRound = ROUNDS[(roundIdx + 1) % ROUNDS.length];
+    const nextNames = nextRound.sequence.map((t) => t.label).join(', ');
+    const voiceOpts = { lang: 'id-ID' as const, voice: 'Kore' as const, quality: 'standard' as const };
+    queuePrefetchAiVoices([
+      { text: `Betul sekali! Berikutnya adalah ${round.answer.label}.`, options: voiceOpts },
+      { text: `Lihat polanya ya: ${nextNames}, lalu apa berikutnya?`, options: voiceOpts },
+    ]);
+  }, [round, roundIdx, resetSeed]);
 
   useEffect(() => {
     return () => {
@@ -126,7 +137,7 @@ export function PatternTrain() {
         window.setTimeout(() => {
           visualDone = true;
           tryAdvance();
-        }, 1400),
+        }, 1200),
         window.setTimeout(() => {
           visualDone = true;
           voiceDone = true;
@@ -141,7 +152,7 @@ export function PatternTrain() {
             window.setTimeout(() => {
               voiceDone = true;
               tryAdvance();
-            }, 220)
+            }, 80)
           );
         },
         onError: () => {
@@ -159,10 +170,12 @@ export function PatternTrain() {
   const handleRestart = () => {
     clearTimers();
     stopSpeech();
+    lastSpokenKeyRef.current = null;
     setRoundIdx(0);
     setSolved(0);
     setStatus('idle');
     setFireworkBurstId(0);
+    setResetSeed((s) => s + 1);
   };
 
   return (

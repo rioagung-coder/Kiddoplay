@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   BookAudio,
@@ -18,8 +18,9 @@ import {
 } from 'lucide-react';
 import { ArenaTimeLimit } from '../types';
 import { APP_IMAGES } from '../data/activities';
+import { SORTING_THEMES, STORY_PROMPTS } from '../data/arenaData';
 import { formatCountdown } from '../utils/storage';
-import { stopSpeech } from '../utils/speech';
+import { stopSpeech, unlockAudioPlayback, warmVoiceImmediate } from '../utils/speech';
 import { SensoryShapeLab } from './arena/SensoryShapeLab';
 import { SortingBoard } from './arena/SortingBoard';
 import { PhonicsStudio } from './arena/PhonicsStudio';
@@ -101,7 +102,85 @@ export function ArenaTab({
     });
   };
 
+  useEffect(() => {
+    if (isLockedByTimer) {
+      stopSpeech();
+    }
+  }, [isLockedByTimer]);
+
+  const getOpeningPromptForCatalogGame = (game: ArenaGame): string => {
+    switch (game.category) {
+      case 'quiz':
+        return game.questions[0]?.prompt ?? '';
+      case 'counting':
+        return game.rounds[0]?.prompt ?? '';
+      case 'sorting': {
+        const first = game.items[0];
+        return first
+          ? `${first.label}, masuk kelompok ${game.groupA.label} atau ${game.groupB.label}?`
+          : '';
+      }
+      case 'pattern':
+        return game.puzzles[0]?.prompt ?? '';
+      case 'memory':
+        return `Yuk cari pasangan gambar kembar di permainan ${game.title}!`;
+      case 'action': {
+        const st = game.steps[0];
+        return st ? `${st.title}. ${st.instruction}` : '';
+      }
+    }
+  };
+
+  const warmOpeningForView = (nextView: Exclude<ArenaView, 'hub' | 'catalogGame'>) => {
+    unlockAudioPlayback();
+    const opts = { lang: 'id-ID' as const, voice: 'Kore' as const, quality: 'standard' as const };
+    if (nextView === 'sorting') {
+      const theme = SORTING_THEMES[0];
+      const first = theme?.items[0];
+      if (first) {
+        warmVoiceImmediate(
+          `${first.label}, masuk kelompok ${theme.groupA.label} atau ${theme.groupB.label}?`,
+          opts
+        );
+      }
+    } else if (nextView === 'pattern') {
+      warmVoiceImmediate(
+        'Lihat polanya ya: Bulat Hijau, Kotak Oranye, Bulat Hijau, lalu apa berikutnya?',
+        opts
+      );
+    } else if (nextView === 'memory') {
+      warmVoiceImmediate('Yuk ketuk dua kartu untuk mencari gambar yang sama!', opts);
+    } else if (nextView === 'phonics') {
+      warmVoiceImmediate('Yuk ketuk kartu untuk mendengar suaranya!', opts);
+    } else if (nextView === 'music') {
+      warmVoiceImmediate('Ayo main xilofon dan ikuti irama bersama!', opts);
+    } else if (nextView === 'story') {
+      const firstStory = STORY_PROMPTS[0];
+      if (firstStory) {
+        warmVoiceImmediate(
+          `${firstStory.title}! ${firstStory.expressiveNarration || firstStory.narration}`,
+          { lang: 'id-ID', voice: 'Kore', quality: 'expressive' }
+        );
+      }
+    }
+  };
+
+  const handlePrewarmCatalogGame = (game: ArenaGame) => {
+    unlockAudioPlayback();
+    const prompt = getOpeningPromptForCatalogGame(game);
+    if (prompt) {
+      warmVoiceImmediate(prompt, { lang: 'id-ID', voice: 'Kore', quality: 'standard' });
+    }
+  };
+
+  const handleOpenView = (nextView: Exclude<ArenaView, 'hub' | 'catalogGame'>) => {
+    warmOpeningForView(nextView);
+    stopSpeech();
+    setView(nextView);
+  };
+
   const handleOpenCatalogGame = (game: ArenaGame) => {
+    handlePrewarmCatalogGame(game);
     stopSpeech();
     setSelectedGame(game);
     setView('catalogGame');
@@ -325,7 +404,8 @@ export function ArenaTab({
               <button
                 key={id}
                 type="button"
-                onClick={() => setView(id)}
+                onPointerDown={() => warmOpeningForView(id)}
+                onClick={() => handleOpenView(id)}
                 className="w-full rounded-3xl bg-white border border-[#EAE2D3] hover:border-[#2A9D8F] overflow-hidden text-left transition-all active:scale-[0.99] cursor-pointer flex items-stretch"
               >
                 <div className="w-24 shrink-0 bg-[#F7F3EB] border-r border-[#EAE2D3]">
@@ -362,7 +442,8 @@ export function ArenaTab({
 
             <button
               type="button"
-              onClick={() => setView('phonics')}
+              onPointerDown={() => warmOpeningForView('phonics')}
+              onClick={() => handleOpenView('phonics')}
               className="w-full rounded-3xl bg-white border border-[#EAE2D3] hover:border-[#E9C46A] overflow-hidden text-left transition-all active:scale-[0.99] cursor-pointer flex items-stretch"
             >
               <div className="w-24 shrink-0 bg-[#F7F3EB] border-r border-[#EAE2D3]">
@@ -391,7 +472,8 @@ export function ArenaTab({
 
             <button
               type="button"
-              onClick={() => setView('story')}
+              onPointerDown={() => warmOpeningForView('story')}
+              onClick={() => handleOpenView('story')}
               className="w-full rounded-3xl bg-white border border-[#EAE2D3] hover:border-[#F4A261] overflow-hidden text-left transition-all active:scale-[0.99] cursor-pointer flex items-stretch"
             >
               <div className="w-24 shrink-0 bg-[#F7F3EB] border-r border-[#EAE2D3]">
@@ -420,7 +502,8 @@ export function ArenaTab({
 
             <button
               type="button"
-              onClick={() => setView('music')}
+              onPointerDown={() => warmOpeningForView('music')}
+              onClick={() => handleOpenView('music')}
               className="w-full rounded-3xl bg-white border border-[#EAE2D3] hover:border-[#2A9D8F] overflow-hidden text-left transition-all active:scale-[0.99] cursor-pointer flex items-stretch"
             >
               <div className="w-24 shrink-0 bg-[#F7F3EB] border-r border-[#EAE2D3]">
@@ -451,6 +534,7 @@ export function ArenaTab({
           <ArenaGameLibrary
             completedIds={completedGameIds}
             onSelectGame={handleOpenCatalogGame}
+            onPrewarmGame={handlePrewarmCatalogGame}
           />
         </>
       ) : (
@@ -473,6 +557,7 @@ export function ArenaTab({
           {view === 'music' && <RhythmMusicLab />}
           {view === 'catalogGame' && selectedGame && (
             <MiniGameRunner
+              key={selectedGame.id}
               game={selectedGame}
               isCompleted={completedGameIds.includes(selectedGame.id)}
               onComplete={handleCompleteCatalogGame}

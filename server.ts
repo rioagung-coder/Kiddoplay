@@ -18,6 +18,12 @@ import {
   updateBuyer,
   verifyBuyerLogin,
 } from './server/accessRegistry.ts';
+import {
+  buildTtsCacheHash,
+  getPermanentTtsAudio,
+  getTtsCacheMode,
+  savePermanentTtsAudio,
+} from './server/ttsCache.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +55,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
     status: 'healthy',
     storage: storage.mode,
     persistentStorage: storage.persistent,
+    ttsCache: getTtsCacheMode(),
     geminiConfigured: Boolean(getGeminiApiKey()),
     uptimeSeconds: Math.floor(process.uptime()),
   });
@@ -86,25 +93,52 @@ type AllowedVoice = 'Kore' | 'Zephyr' | 'Puck' | 'Charon' | 'Fenrir';
 const ALLOWED_VOICES = new Set<AllowedVoice>(['Kore', 'Zephyr', 'Puck', 'Charon', 'Fenrir']);
 
 // Bounded in-memory caches for instant replay without re-spending quota
-const WAV_CACHE_MAX = 220;
-const wavCache = new Map<string, { data: string; mimeType: string; model: TtsModel }>();
+const WAV_CACHE_MAX = 600;
+const wavCache = new Map<string, { data: string; mimeType: string; model: string }>();
 const PCM_CACHE_MAX = 60;
-const pcmCache = new Map<string, { buffer: Buffer; model: TtsModel }>();
+const pcmCache = new Map<string, { buffer: Buffer; model: string }>();
 
 // Deduplicate concurrent identical unary TTS requests
-const inFlightUnary = new Map<string, Promise<{ data: string; mimeType: string; model: TtsModel }>>();
+const inFlightUnary = new Map<string, Promise<{ data: string; mimeType: string; model: string }>>();
 
-// Track short cooldown per model when upstream returns 429 so we don't stall on exhausted tier
+// Adaptive cooldown per model when upstream returns 429:
+// 1st hit = 60s (recovers quickly after RPM burst), 2nd = 3 min, 3rd+ = 10 min
 const modelCooldownUntil = new Map<TtsModel, number>();
-const COOLDOWN_MS = 10 * 60 * 1000;
+const modelRateLimitStreak = new Map<TtsModel, number>();
+const COOLDOWN_STEPS_MS = [60_000, 3 * 60_000, 10 * 60_000];
 
 function isCoolingDown(model: TtsModel): boolean {
   const until = modelCooldownUntil.get(model) ?? 0;
   return Date.now() < until;
 }
 
-function markRateLimited(model: TtsModel): void {
-  modelCooldownUntil.set(model, Date.now() + COOLDOWN_MS);
+function markRateLimited(model: TtsModel): number {
+  const nextStreak = (modelRateLimitStreak.get(model) ?? 0) + 1;
+  modelRateLimitStreak.set(model, nextStreak);
+  const duration = COOLDOWN_STEPS_MS[Math.min(nextStreak - 1, COOLDOWN_STEPS_MS.length - 1)];
+  modelCooldownUntil.set(model, Date.now() + duration);
+  return duration;
+}
+
+function clearRateLimitStreak(model: TtsModel): void {
+  modelRateLimitStreak.delete(model);
+  modelCooldownUntil.delete(model);
+}
+
+function getNextCooldownRetryMs(): number {
+  const now = Date.now();
+  let shortestRemaining = COOLDOWN_STEPS_MS[0];
+  let foundActive = false;
+  for (const until of modelCooldownUntil.values()) {
+    const remaining = until - now;
+    if (remaining > 0) {
+      if (!foundActive || remaining < shortestRemaining) {
+        shortestRemaining = remaining;
+        foundActive = true;
+      }
+    }
+  }
+  return Math.max(15_000, shortestRemaining);
 }
 
 function setBounded<V>(map: Map<string, V>, max: number, key: string, value: V): void {
@@ -120,6 +154,12 @@ function getStatus(err: unknown): number | undefined {
     (err as { status?: number; statusCode?: number })?.status ??
     (err as { status?: number; statusCode?: number })?.statusCode
   );
+}
+
+function isRateLimitError(err: unknown): boolean {
+  if (getStatus(err) === 429) return true;
+  const msg = (err as Error)?.message ?? String(err ?? '');
+  return /\b429\b|RESOURCE_EXHAUSTED|RATE_LIMIT|quota/i.test(msg);
 }
 
 function sanitizeVoice(raw: unknown): AllowedVoice {
@@ -176,15 +216,16 @@ function buildModelOrder(quality: 'expressive' | 'standard'): TtsModel[] {
   return active;
 }
 
-// Unary WAV endpoint (ideal for phonics cards, animals, bilingual words)
+// Unary WAV endpoint with multi-tier permanent human VO cache (RAM -> Disk -> Supabase -> Gemini)
 app.post('/api/tts', async (req: Request, res: Response) => {
   try {
     const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     const lang = req.body?.lang === 'en-US' ? 'en-US' : 'id-ID';
     const rawStyle = typeof req.body?.style === 'string' ? req.body.style.trim() : '';
     const quality: 'expressive' | 'standard' =
-      req.body?.quality === 'standard' ? 'standard' : 'expressive';
+      req.body?.quality === 'expressive' ? 'expressive' : 'standard';
     const voice = sanitizeVoice(req.body?.voice);
+    const cacheOnly = req.body?.cacheOnly === true;
 
     if (!rawText) {
       res.status(400).json({ error: 'Teks suara tidak boleh kosong.' });
@@ -194,25 +235,61 @@ app.post('/api/tts', async (req: Request, res: Response) => {
       res.status(400).json({ error: 'Teks suara terlalu panjang.' });
       return;
     }
-    if (!getGeminiApiKey()) {
-      res.status(503).json({ error: 'API key suara belum dikonfigurasi di server.' });
-      return;
-    }
 
     const style = rawStyle || defaultStyle(lang, quality === 'expressive', voice);
-    const cacheKey = `${quality}|${voice}|${lang}|${style}|${rawText}`;
-    const cached = wavCache.get(cacheKey);
-    if (cached) {
+    const cacheHash = buildTtsCacheHash(voice, lang, rawText);
+
+    // Tier 1: Server RAM cache (0ms, zero quota)
+    const cachedRam = wavCache.get(cacheHash);
+    if (cachedRam) {
       res.json({
-        audioBase64: cached.data,
-        mimeType: cached.mimeType,
-        model: cached.model,
+        audioBase64: cachedRam.data,
+        mimeType: cachedRam.mimeType,
+        model: cachedRam.model,
         cached: true,
+        source: 'memory',
       });
       return;
     }
 
-    const pending = inFlightUnary.get(cacheKey);
+    // Tier 2: Permanent Disk & Shared Supabase cache (survives restarts & works even during quota cooldown)
+    const permanentHit = await getPermanentTtsAudio(cacheHash);
+    if (permanentHit) {
+      setBounded(wavCache, WAV_CACHE_MAX, cacheHash, {
+        data: permanentHit.data,
+        mimeType: permanentHit.mimeType,
+        model: permanentHit.model,
+      });
+      res.json({
+        audioBase64: permanentHit.data,
+        mimeType: permanentHit.mimeType,
+        model: permanentHit.model,
+        cached: true,
+        source: 'permanent',
+      });
+      return;
+    }
+
+    // If client only queried shared permanent cache while in cooldown, stop here without hitting Gemini
+    if (cacheOnly) {
+      res.json({
+        fallback: 'device',
+        code: 'CACHE_MISS_COOLDOWN',
+        retryAfterMs: getNextCooldownRetryMs(),
+      });
+      return;
+    }
+
+    if (!getGeminiApiKey()) {
+      res.json({
+        fallback: 'device',
+        code: 'NO_API_KEY',
+        error: 'API key suara belum dikonfigurasi di server.',
+      });
+      return;
+    }
+
+    const pending = inFlightUnary.get(cacheHash);
     if (pending) {
       const result = await pending;
       res.json({ audioBase64: result.data, mimeType: result.mimeType, model: result.model });
@@ -221,9 +298,11 @@ app.post('/api/tts', async (req: Request, res: Response) => {
 
     const candidates = buildModelOrder(quality);
     if (candidates.length === 0) {
-      res.status(429).json({
+      res.json({
+        fallback: 'device',
         code: 'RATE_LIMIT',
-        error: 'Kuota suara AI harian sementara penuh. Memutar suara perangkat.',
+        retryAfterMs: getNextCooldownRetryMs(),
+        error: 'Kuota suara AI sementara penuh. Memutar suara perangkat.',
       });
       return;
     }
@@ -257,17 +336,28 @@ app.post('/api/tts', async (req: Request, res: Response) => {
           if (!audio?.data) {
             throw new Error(`Empty audio payload from ${model}`);
           }
+          clearRateLimitStreak(model);
           const entry = {
             data: audio.data,
             mimeType: audio.mime_type || 'audio/wav',
             model,
           };
-          setBounded(wavCache, WAV_CACHE_MAX, cacheKey, entry);
+          setBounded(wavCache, WAV_CACHE_MAX, cacheHash, entry);
+          savePermanentTtsAudio(
+            cacheHash,
+            {
+              ...entry,
+              voice,
+              lang,
+              cachedAt: new Date().toISOString(),
+            },
+            rawText
+          );
           return entry;
         } catch (err) {
           lastErr = err;
           const status = getStatus(err);
-          if (status === 429) {
+          if (isRateLimitError(err)) {
             sawRateLimit = true;
             markRateLimited(model);
             continue;
@@ -287,32 +377,39 @@ app.post('/api/tts', async (req: Request, res: Response) => {
       throw lastErr ?? new Error('No TTS model succeeded');
     })();
 
-    inFlightUnary.set(cacheKey, task);
+    inFlightUnary.set(cacheHash, task);
     try {
       const result = await task;
       res.json({ audioBase64: result.data, mimeType: result.mimeType, model: result.model });
     } finally {
-      inFlightUnary.delete(cacheKey);
+      inFlightUnary.delete(cacheHash);
     }
   } catch (err: unknown) {
     const status = getStatus(err);
     const errMsg = (err as Error)?.message ?? String(err ?? '');
-    console.error('TTS error:', status ?? '', errMsg);
-    if (status === 429) {
-      res.status(429).json({
+    if (isRateLimitError(err)) {
+      res.json({
+        fallback: 'device',
         code: 'RATE_LIMIT',
-        error: 'Kuota suara AI harian sementara penuh. Memutar suara perangkat.',
+        retryAfterMs: getNextCooldownRetryMs(),
+        error: 'Kuota suara AI sementara penuh. Memutar suara perangkat.',
       });
       return;
     }
     if (/API_KEY_INVALID|API key not valid/i.test(errMsg)) {
-      res.status(503).json({
+      res.json({
+        fallback: 'device',
         code: 'INVALID_API_KEY',
         error: 'API key suara Gemini tidak valid atau belum aktif.',
       });
       return;
     }
-    res.status(500).json({ error: 'Gagal memproses suara alami.' });
+    console.warn('TTS fallback to device voice:', status ?? '', errMsg);
+    res.json({
+      fallback: 'device',
+      code: 'TTS_UNAVAILABLE',
+      error: 'Suara AI sementara tidak tersedia. Memutar suara perangkat.',
+    });
   }
 });
 
@@ -322,7 +419,7 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
   const lang = req.body?.lang === 'en-US' ? 'en-US' : 'id-ID';
   const rawStyle = typeof req.body?.style === 'string' ? req.body.style.trim() : '';
   const quality: 'expressive' | 'standard' =
-    req.body?.quality === 'standard' ? 'standard' : 'expressive';
+    req.body?.quality === 'expressive' ? 'expressive' : 'standard';
   const voice = sanitizeVoice(req.body?.voice);
 
   if (!rawText) {
@@ -334,7 +431,11 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
     return;
   }
   if (!getGeminiApiKey()) {
-    res.status(503).json({ error: 'API key suara belum dikonfigurasi di server.' });
+    res.json({
+      fallback: 'device',
+      code: 'NO_API_KEY',
+      error: 'API key suara belum dikonfigurasi di server.',
+    });
     return;
   }
 
@@ -352,9 +453,11 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
 
   const candidates = buildModelOrder(quality);
   if (candidates.length === 0) {
-    res.status(429).json({
+    res.json({
+      fallback: 'device',
       code: 'RATE_LIMIT',
-      error: 'Kuota suara AI harian sementara penuh. Memutar suara perangkat.',
+      retryAfterMs: getNextCooldownRetryMs(),
+      error: 'Kuota suara AI sementara penuh. Memutar suara perangkat.',
     });
     return;
   }
@@ -421,6 +524,7 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
         throw new Error(`Empty audio stream from ${model}`);
       }
 
+      clearRateLimitStreak(model);
       const full = Buffer.concat(chunks);
       if (full.length <= 2_800_000) {
         setBounded(pcmCache, PCM_CACHE_MAX, cacheKey, { buffer: full, model });
@@ -433,16 +537,16 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
     } catch (err: unknown) {
       lastErr = err;
       const status = getStatus(err);
-      console.error(`TTS stream error (${model}):`, status ?? '', (err as Error)?.message ?? err);
       if (res.headersSent) {
         if (!res.writableEnded) res.end();
         return;
       }
-      if (status === 429) {
+      if (isRateLimitError(err)) {
         sawRateLimit = true;
         markRateLimited(model);
         continue;
       }
+      console.warn(`TTS stream fallback (${model}):`, status ?? '', (err as Error)?.message ?? err);
       if (status === 404 || status === 503) {
         continue;
       }
@@ -451,22 +555,29 @@ app.post('/api/tts/stream', async (req: Request, res: Response) => {
   }
 
   if (sawRateLimit) {
-    res.status(429).json({
+    res.json({
+      fallback: 'device',
       code: 'RATE_LIMIT',
-      error: 'Kuota suara AI harian sementara penuh. Memutar suara perangkat.',
+      retryAfterMs: getNextCooldownRetryMs(),
+      error: 'Kuota suara AI sementara penuh. Memutar suara perangkat.',
     });
     return;
   }
   const errMsg = (lastErr as Error)?.message ?? String(lastErr ?? '');
   if (/API_KEY_INVALID|API key not valid/i.test(errMsg)) {
-    res.status(503).json({
+    res.json({
+      fallback: 'device',
       code: 'INVALID_API_KEY',
       error: 'API key suara Gemini tidak valid atau belum aktif.',
     });
     return;
   }
-  console.error('TTS stream failed:', errMsg);
-  res.status(500).json({ error: 'Gagal memproses stream suara.' });
+  console.warn('TTS stream fallback to device voice:', errMsg);
+  res.json({
+    fallback: 'device',
+    code: 'TTS_UNAVAILABLE',
+    error: 'Suara AI sementara tidak tersedia. Memutar suara perangkat.',
+  });
 });
 
 // ============================================================

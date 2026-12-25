@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, RotateCcw, Volume2, VolumeX } from 'lucide-react';
 import {
   ColorOption,
@@ -7,7 +7,8 @@ import {
   ShapeKind,
   ShapeOption,
 } from '../../data/arenaData';
-import { playAudio, playGentleChime, stopSpeech } from '../../utils/speech';
+import { playAudio, playGentleChime, queuePrefetchAiVoices, stopSpeech } from '../../utils/speech';
+import { FireworkBurst } from './FireworkBurst';
 
 interface RoundTarget {
   color: ColorOption;
@@ -76,7 +77,7 @@ function ShapeSvg({
   );
 }
 
-function createRound(): { target: RoundTarget; options: RoundCard[] } {
+function createRound(): { id: number; target: RoundTarget; options: RoundCard[] } {
   const color = MONTESSORI_COLORS[Math.floor(Math.random() * MONTESSORI_COLORS.length)];
   const shape = MONTESSORI_SHAPES[Math.floor(Math.random() * MONTESSORI_SHAPES.length)];
   const target: RoundTarget = { color, shape };
@@ -101,20 +102,32 @@ function createRound(): { target: RoundTarget; options: RoundCard[] } {
     [cards[i], cards[j]] = [cards[j], cards[i]];
   }
 
-  return { target, options: cards };
+  return { id: Date.now() + Math.random(), target, options: cards };
 }
 
 export function SensoryShapeLab() {
   const [round, setRound] = useState(() => createRound());
+  const [nextRound, setNextRound] = useState(() => createRound());
   const [score, setScore] = useState(0);
   const [muted, setMuted] = useState(false);
   const [feedback, setFeedback] = useState<'idle' | 'correct' | 'retry'>('idle');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [fireworkBurstId, setFireworkBurstId] = useState(0);
+
+  const timersRef = useRef<number[]>([]);
+  const lastSpokenRoundIdRef = useRef<number | null>(null);
+  const clearTimers = () => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  };
 
   const instructionText = `Ketuk ${round.target.shape.labelId} warna ${round.target.color.labelId}`;
 
   useEffect(() => {
-    return () => stopSpeech();
+    return () => {
+      clearTimers();
+      stopSpeech();
+    };
   }, []);
 
   const handleSpeakPrompt = (target: RoundTarget) => {
@@ -124,10 +137,30 @@ export function SensoryShapeLab() {
       `Cari ${target.shape.labelId} warna ${target.color.labelId}`,
       {
         lang: 'id-ID',
-        rate: 0.9,
+        rate: 0.92,
       }
     );
   };
+
+  // Auto-speak instruction when game opens and on every new round, then sequentially warm praise + next round
+  useEffect(() => {
+    if (muted) return;
+    if (lastSpokenRoundIdRef.current === round.id) return;
+    lastSpokenRoundIdRef.current = round.id;
+    handleSpeakPrompt(round.target);
+    const voiceOpts = { lang: 'id-ID' as const, voice: 'Kore' as const, quality: 'standard' as const };
+    queuePrefetchAiVoices([
+      {
+        text: `Benar! Ini ${round.target.shape.labelId} warna ${round.target.color.labelId}.`,
+        options: voiceOpts,
+      },
+      {
+        text: `Cari ${nextRound.target.shape.labelId} warna ${nextRound.target.color.labelId}`,
+        options: voiceOpts,
+      },
+    ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [round, nextRound, muted]);
 
   const handlePick = (card: RoundCard) => {
     if (feedback === 'correct') return;
@@ -137,31 +170,66 @@ export function SensoryShapeLab() {
       card.color.id === round.target.color.id && card.shape.id === round.target.shape.id;
 
     if (isMatch) {
+      clearTimers();
       setFeedback('correct');
       setScore((prev) => prev + 1);
+      setFireworkBurstId((n) => n + 1);
+
+      let visualDone = false;
+      let voiceDone = muted;
+      let advanced = false;
+
+      const tryAdvance = () => {
+        if (advanced || !visualDone || !voiceDone) return;
+        advanced = true;
+        clearTimers();
+        setRound(nextRound);
+        setNextRound(createRound());
+        setFeedback('idle');
+        setSelectedId(null);
+      };
+
+      timersRef.current.push(
+        window.setTimeout(() => {
+          visualDone = true;
+          tryAdvance();
+        }, 1200),
+        window.setTimeout(() => {
+          visualDone = true;
+          voiceDone = true;
+          tryAdvance();
+        }, 5500)
+      );
+
       if (!muted) {
         playGentleChime('success');
         playAudio(
-          card.shape.audioSrc,
+          '',
           `Benar! Ini ${card.shape.labelId} warna ${card.color.labelId}.`,
           {
             lang: 'id-ID',
             rate: 0.92,
+            onEnd: () => {
+              timersRef.current.push(
+                window.setTimeout(() => {
+                  voiceDone = true;
+                  tryAdvance();
+                }, 80)
+              );
+            },
+            onError: () => {
+              voiceDone = true;
+              tryAdvance();
+            },
           }
         );
       }
-      window.setTimeout(() => {
-        const next = createRound();
-        setRound(next);
-        setFeedback('idle');
-        setSelectedId(null);
-      }, 1350);
     } else {
       setFeedback('retry');
       if (!muted) {
         playGentleChime('retry');
         playAudio(
-          card.color.audioSrc,
+          '',
           `Hampir tepat, itu ${card.shape.labelId} warna ${card.color.labelId}. Coba lagi ya.`,
           {
             lang: 'id-ID',
@@ -173,11 +241,12 @@ export function SensoryShapeLab() {
   };
 
   const handleNewRound = () => {
+    clearTimers();
+    stopSpeech();
     const next = createRound();
     setRound(next);
     setFeedback('idle');
     setSelectedId(null);
-    handleSpeakPrompt(next.target);
   };
 
   return (
@@ -203,7 +272,8 @@ export function SensoryShapeLab() {
       </div>
 
       {/* Prompt Card */}
-      <div className="rounded-3xl bg-[#E6F4F1] border border-[#C2E3DC] p-5 text-center space-y-3">
+      <div className="relative overflow-hidden rounded-3xl bg-[#E6F4F1] border border-[#C2E3DC] p-5 text-center space-y-3">
+        <FireworkBurst burstId={fireworkBurstId} />
         <div className="flex items-center justify-center gap-2">
           <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/80 text-xs font-semibold text-[#1E756B] tabular-nums">
             <span>Cocok: {score}</span>

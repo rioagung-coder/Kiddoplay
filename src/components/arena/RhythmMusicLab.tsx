@@ -14,6 +14,7 @@ import {
   playRhythmBeat,
   type RhythmBeatSound,
 } from '../../utils/musicAudio';
+import { speakText, stopSpeech } from '../../utils/speech';
 
 type MusicLabMode = 'xylophone' | 'rhythm';
 
@@ -219,8 +220,10 @@ export function RhythmMusicLab() {
   }, [clearSequenceTimers]);
 
   useEffect(() => {
+    speakText('Ayo main xilofon dan ikuti irama bersama!', { lang: 'id-ID', rate: 0.94 });
     const barTimers = barTimeoutsRef.current;
     return () => {
+      stopSpeech();
       clearSequenceTimers();
       Object.values(barTimers).forEach((id) => window.clearTimeout(id));
     };
@@ -244,6 +247,9 @@ export function RhythmMusicLab() {
 
   const triggerBar = useCallback(
     (bar: PentatonicBar, fromDemo = false) => {
+      if (!fromDemo) {
+        stopSpeech();
+      }
       if (!fromDemo && isPlayingDemo) {
         clearSequenceTimers();
         setIsPlayingDemo(false);
@@ -259,6 +265,7 @@ export function RhythmMusicLab() {
   );
 
   const handlePlayGentleMelody = () => {
+    stopSpeech();
     ensureMusicAudioContext();
     if (isPlayingDemo) {
       stopAllPlayback();
@@ -286,6 +293,7 @@ export function RhythmMusicLab() {
   const currentPattern = RHYTHM_PATTERNS[patternIdx];
 
   const handlePlayPattern = () => {
+    stopSpeech();
     ensureMusicAudioContext();
     if (isPlayingPattern) {
       stopAllPlayback();
@@ -365,7 +373,10 @@ export function RhythmMusicLab() {
 
         <button
           type="button"
-          onClick={() => setMuted((prev) => !prev)}
+          onClick={() => {
+            if (!muted) stopSpeech();
+            setMuted((prev) => !prev);
+          }}
           aria-label={muted ? 'Aktifkan suara musik' : 'Bisukan suara musik'}
           className="min-h-[44px] min-w-[44px] rounded-2xl bg-white border border-[#EAE2D3] hover:border-[#2A9D8F] text-[#264653] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
         >

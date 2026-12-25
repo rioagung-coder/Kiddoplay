@@ -7,7 +7,7 @@ export const DEMO_ACCESS_CODE = 'KIDDOPLAY2026';
 export const PRICE_TEXT = 'Rp 99.000';
 export const FREE_DAYS_LIMIT = 3;
 
-export const CHECKOUT_PLACEHOLDER_URL = 'https://lynk.id/kiddoplay-akses-penuh';
+export const CHECKOUT_PLACEHOLDER_URL = 'https://kiddo-play.orderhero.id/form/form-order-kiddo-play';
 export const WHATSAPP_ORDER_PLACEHOLDER = 'https://wa.me/6281234567890?text=Halo%20Admin%20Kiddo%20Play%2C%20saya%20mau%20beli%20PIN%20Akses%20Selamanya%20(Rp%2099.000)';
 
 export const DEFAULT_STATE: AppState = {

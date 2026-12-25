@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Loader2, Package, RefreshCw, Square, Volume2 } from 'lucide-react';
 import { STORY_PROMPTS } from '../../data/arenaData';
-import { playAudio, stopSpeech, VoicePersona } from '../../utils/speech';
+import { playAudio, queuePrefetchAiVoices, stopSpeech, VoicePersona } from '../../utils/speech';
 
 interface StoryVoiceOption {
   id: VoicePersona;
@@ -66,13 +66,16 @@ export function StoryPrompts() {
     return () => stopSpeech();
   }, []);
 
-  const startNarration = (voiceOpt: StoryVoiceOption) => {
+  const startNarration = (
+    voiceOpt: StoryVoiceOption,
+    targetPrompt = prompt
+  ) => {
     setErrorMsg(null);
     setIsPlaying(true);
     setIsLoading(false);
 
-    const personaAudioFile = getPersonaAudioSrc(prompt.audioSrc, voiceOpt.slug);
-    const storyText = `${prompt.title}! ${prompt.expressiveNarration || prompt.narration}`;
+    const personaAudioFile = getPersonaAudioSrc(targetPrompt.audioSrc, voiceOpt.slug);
+    const storyText = `${targetPrompt.title}! ${targetPrompt.expressiveNarration || targetPrompt.narration}`;
 
     playAudio(personaAudioFile, storyText, {
       lang: 'id-ID',
@@ -98,6 +101,27 @@ export function StoryPrompts() {
     });
   };
 
+  // Auto-read the story as soon as Story & Roleplay Prompts opens or switches story,
+  // and sequentially pre-warm the next story in the active character's voice.
+  useEffect(() => {
+    startNarration(selectedVoice, prompt);
+    const nextPrompt = STORY_PROMPTS[(index + 1) % STORY_PROMPTS.length];
+    if (nextPrompt) {
+      queuePrefetchAiVoices([
+        {
+          text: `${nextPrompt.title}! ${nextPrompt.expressiveNarration || nextPrompt.narration}`,
+          options: {
+            lang: 'id-ID',
+            voice: selectedVoice.id,
+            style: selectedVoice.style,
+            quality: 'expressive',
+          },
+        },
+      ]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [index]);
+
   const handleToggleNarrate = () => {
     if (isPlaying || isLoading) {
       stopSpeech();
@@ -111,16 +135,12 @@ export function StoryPrompts() {
   };
 
   const handleSelectVoice = (opt: StoryVoiceOption) => {
-    const wasActive = isPlaying || isLoading;
     stopSpeech();
     setIsPlaying(false);
     setIsLoading(false);
     setErrorMsg(null);
     setVoice(opt.id);
-
-    if (wasActive) {
-      startNarration(opt);
-    }
+    startNarration(opt, prompt);
   };
 
   const handleNextPrompt = () => {

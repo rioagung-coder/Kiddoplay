@@ -1,78 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import {
-  Apple,
-  Bike,
-  Bird,
-  Car,
-  Carrot,
-  Cat,
-  CheckCircle2,
-  Citrus,
-  Cloud,
-  Fish,
-  Leaf,
-  Moon,
-  Plane,
-  Rabbit,
-  RotateCcw,
-  Shell,
-  Sprout,
-  Star,
-  Sun,
-  Waves,
-  Wheat,
-} from 'lucide-react';
+import { CheckCircle2, RotateCcw, Waves } from 'lucide-react';
 import { SORTING_THEMES, SortingItem, SortingThemeId } from '../../data/arenaData';
-import { playGentleChime, prefetchAiVoice, speakText, stopSpeech } from '../../utils/speech';
+import { playGentleChime, queuePrefetchAiVoices, speakText, stopSpeech } from '../../utils/speech';
 import { FireworkBurst } from './FireworkBurst';
+import { GameElementArt } from './GameElementArt';
 
 function ItemIcon({ item }: { item: SortingItem }) {
-  const iconProps = { className: 'w-7 h-7', style: { color: item.color }, strokeWidth: 2 };
-  switch (item.kind) {
-    case 'cat':
-      return <Cat {...iconProps} />;
-    case 'elephant':
-      return <Rabbit {...iconProps} />;
-    case 'rabbit':
-      return <Rabbit {...iconProps} />;
-    case 'chicken':
-    case 'bird':
-      return <Bird {...iconProps} />;
-    case 'fish':
-    case 'whale':
-      return <Fish {...iconProps} />;
-    case 'octopus':
-    case 'crab':
-      return <Shell {...iconProps} />;
-    case 'apple':
-    case 'tomato':
-      return <Apple {...iconProps} />;
-    case 'orange':
-      return <Citrus {...iconProps} />;
-    case 'banana':
-    case 'sun':
-      return <Sun {...iconProps} />;
-    case 'grape':
-      return <Sprout {...iconProps} />;
-    case 'carrot':
-      return <Carrot {...iconProps} />;
-    case 'broccoli':
-      return <Leaf {...iconProps} />;
-    case 'corn':
-      return <Wheat {...iconProps} />;
-    case 'moon':
-      return <Moon {...iconProps} />;
-    case 'cloud':
-      return <Cloud {...iconProps} />;
-    case 'star':
-      return <Star {...iconProps} />;
-    case 'car':
-      return <Car {...iconProps} />;
-    case 'plane':
-      return <Plane {...iconProps} />;
-    case 'bike':
-      return <Bike {...iconProps} />;
-  }
+  return (
+    <GameElementArt
+      label={item.label}
+      fallbackLabel={item.labelEn}
+      color={item.color}
+      size={78}
+    />
+  );
 }
 
 export function SortingBoard() {
@@ -83,8 +24,10 @@ export function SortingBoard() {
   const [feedback, setFeedback] = useState<'idle' | 'correct' | 'retry'>('idle');
   const [locked, setLocked] = useState(false);
   const [fireworkBurstId, setFireworkBurstId] = useState(0);
+  const [resetSeed, setResetSeed] = useState(0);
 
   const timersRef = useRef<number[]>([]);
+  const lastSpokenKeyRef = useRef<string | null>(null);
   const clearTimers = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
     timersRef.current = [];
@@ -94,15 +37,30 @@ export function SortingBoard() {
   const currentItem: SortingItem | undefined = theme.items[index];
   const isDone = index >= theme.items.length;
 
+  // Auto-speak active item on open, theme change, reset, and every advance to next item
   useEffect(() => {
     if (!currentItem) return;
+    const key = `${theme.id}|r${resetSeed}|${index}|${currentItem.id}`;
+    if (lastSpokenKeyRef.current !== key) {
+      lastSpokenKeyRef.current = key;
+      const promptText =
+        index === 0
+          ? `${currentItem.label}, masuk kelompok ${theme.groupA.label} atau ${theme.groupB.label}?`
+          : `${currentItem.label}, masuk kelompok yang mana?`;
+      speakText(promptText, { lang: 'id-ID', rate: 0.92 });
+    }
+
     const targetLabel = currentItem.group === 'A' ? theme.groupA.label : theme.groupB.label;
-    prefetchAiVoice(`${currentItem.label} masuk ke kelompok ${targetLabel}. Hebat!`, {
-      lang: 'id-ID',
-      voice: 'Kore',
-      quality: 'expressive',
-    });
-  }, [currentItem, theme]);
+    const nextItem = theme.items[index + 1];
+    const voiceOpts = { lang: 'id-ID' as const, voice: 'Kore' as const, quality: 'standard' as const };
+    const queue = [
+      { text: `${currentItem.label} masuk ke kelompok ${targetLabel}. Hebat!`, options: voiceOpts },
+    ];
+    if (nextItem) {
+      queue.push({ text: `${nextItem.label}, masuk kelompok yang mana?`, options: voiceOpts });
+    }
+    queuePrefetchAiVoices(queue);
+  }, [currentItem, index, theme, resetSeed]);
 
   useEffect(() => {
     return () => {
@@ -114,6 +72,7 @@ export function SortingBoard() {
   const resetBoard = (nextThemeId: SortingThemeId = themeId) => {
     clearTimers();
     stopSpeech();
+    lastSpokenKeyRef.current = null;
     setThemeId(nextThemeId);
     setIndex(0);
     setBucketA([]);
@@ -121,6 +80,7 @@ export function SortingBoard() {
     setFeedback('idle');
     setLocked(false);
     setFireworkBurstId(0);
+    setResetSeed((s) => s + 1);
   };
 
   const handleSort = (choice: 'A' | 'B') => {
@@ -161,7 +121,7 @@ export function SortingBoard() {
         window.setTimeout(() => {
           visualDone = true;
           tryAdvance();
-        }, 1250),
+        }, 1150),
         window.setTimeout(() => {
           visualDone = true;
           voiceDone = true;
@@ -177,7 +137,7 @@ export function SortingBoard() {
             window.setTimeout(() => {
               voiceDone = true;
               tryAdvance();
-            }, 200)
+            }, 80)
           );
         },
         onError: () => {
@@ -248,10 +208,10 @@ export function SortingBoard() {
           </div>
 
           <div
-            className={`w-20 h-20 rounded-3xl bg-[#F7F3EB] border mx-auto flex items-center justify-center transition-all ${
+            className={`w-[86px] h-[86px] rounded-[24px] mx-auto flex items-center justify-center transition-all ${
               feedback === 'correct'
-                ? 'border-[#2A9D8F] ring-2 ring-[#E9C46A]/80 animate-gentle-bounce'
-                : 'border-[#EAE2D3]'
+                ? 'ring-2 ring-[#E9C46A]/90 animate-gentle-bounce'
+                : ''
             }`}
           >
             <ItemIcon item={currentItem} />
@@ -291,8 +251,9 @@ export function SortingBoard() {
             {bucketA.map((item) => (
               <span
                 key={item.id}
-                className="text-[11px] font-semibold bg-white/80 text-[#264653] px-2 py-0.5 rounded-lg"
+                className="inline-flex items-center gap-1 text-[11px] font-semibold bg-white/85 text-[#264653] pl-1 pr-2 py-0.5 rounded-lg"
               >
+                <GameElementArt label={item.label} fallbackLabel={item.labelEn} size={18} />
                 {item.label}
               </span>
             ))}
@@ -322,8 +283,9 @@ export function SortingBoard() {
             {bucketB.map((item) => (
               <span
                 key={item.id}
-                className="text-[11px] font-semibold bg-white/80 text-[#264653] px-2 py-0.5 rounded-lg"
+                className="inline-flex items-center gap-1 text-[11px] font-semibold bg-white/85 text-[#264653] pl-1 pr-2 py-0.5 rounded-lg"
               >
+                <GameElementArt label={item.label} fallbackLabel={item.labelEn} size={18} />
                 {item.label}
               </span>
             ))}

@@ -16,7 +16,7 @@ import {
   isAiVoiceEnabled,
   playAudio,
   playGentleChime,
-  prefetchAiVoice,
+  queuePrefetchAiVoices,
   setAiVoiceEnabled,
   stopSpeech,
 } from '../../utils/speech';
@@ -76,6 +76,8 @@ export function MiniGameRunner({
   const [locked, setLocked] = useState(false);
   const [fireworkBurstId, setFireworkBurstId] = useState(0);
   const [celebratedKey, setCelebratedKey] = useState<string | null>(null);
+  const [replaySeed, setReplaySeed] = useState(0);
+  const lastAutoSpokenKeyRef = useRef<string | null>(null);
 
   // Sorting state
   const [sortDone, setSortDone] = useState<string[]>([]);
@@ -151,33 +153,153 @@ export function MiniGameRunner({
     setMatchedIds([]);
     setActionRunning(false);
     setActionSecLeft(game.category === 'action' ? game.steps[0]?.seconds ?? 5 : 0);
+    lastAutoSpokenKeyRef.current = null;
     return () => {
       clearAdvanceTimer();
       stopSpeech();
     };
   }, [game]);
 
-  // Pre-warm praise voice-over for the active question so audio starts immediately with zero lag
-  useEffect(() => {
-    if (muted || !useAiVoice || finished) return;
-    const voiceOpts = { lang: 'id-ID' as const, voice: 'Kore' as const, quality: 'expressive' as const };
+  // Compute the voice-over prompt for the active question/round/step so it auto-speaks
+  // right when a game opens and automatically on every transition to the next question.
+  const activeAutoPrompt = useMemo(() => {
+    if (finished) return null;
     if (game.category === 'quiz') {
       const q = game.questions[stepIdx];
-      if (q) prefetchAiVoice(`Benar sekali! ${q.fact}`, voiceOpts);
+      if (!q) return null;
+      return {
+        key: `${game.id}|r${replaySeed}|quiz|${stepIdx}`,
+        audioFile: q.audioSrc,
+        text: q.prompt,
+      };
+    }
+    if (game.category === 'counting') {
+      const r = game.rounds[stepIdx];
+      if (!r) return null;
+      return {
+        key: `${game.id}|r${replaySeed}|count|${stepIdx}`,
+        audioFile: r.audioSrc,
+        text: r.prompt,
+      };
+    }
+    if (game.category === 'sorting') {
+      const remaining = game.items.filter((it) => !sortDone.includes(it.id));
+      const current = remaining[0];
+      if (!current) return null;
+      const isFirst = sortDone.length === 0;
+      return {
+        key: `${game.id}|r${replaySeed}|sort|${current.id}`,
+        audioFile: '',
+        text: isFirst
+          ? `${current.label}, masuk kelompok ${game.groupA.label} atau ${game.groupB.label}?`
+          : `${current.label}, masuk kelompok yang mana?`,
+      };
+    }
+    if (game.category === 'pattern') {
+      const p = game.puzzles[stepIdx];
+      if (!p) return null;
+      return {
+        key: `${game.id}|r${replaySeed}|pattern|${stepIdx}`,
+        audioFile: p.audioSrc,
+        text: p.prompt,
+      };
+    }
+    if (game.category === 'memory') {
+      return {
+        key: `${game.id}|r${replaySeed}|memory|${memRound}`,
+        audioFile: '',
+        text:
+          memRound === 0
+            ? `Yuk cari pasangan gambar kembar di permainan ${game.title}!`
+            : `Ronde ${memRound + 1}! Yuk temukan pasangan gambar kembar lagi!`,
+      };
+    }
+    if (game.category === 'action') {
+      const st = game.steps[stepIdx];
+      if (!st) return null;
+      return {
+        key: `${game.id}|r${replaySeed}|action|${stepIdx}`,
+        audioFile: st.audioSrc,
+        text: `${st.title}. ${st.instruction}`,
+      };
+    }
+    return null;
+  }, [game, stepIdx, sortDone, memRound, finished, replaySeed]);
+
+  // Automatically read the current question when the game opens or advances to the next question
+  useEffect(() => {
+    if (muted || finished || !activeAutoPrompt) return;
+    if (lastAutoSpokenKeyRef.current === activeAutoPrompt.key) return;
+    lastAutoSpokenKeyRef.current = activeAutoPrompt.key;
+    speak(activeAutoPrompt.audioFile, activeAutoPrompt.text);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAutoPrompt, muted, finished]);
+
+  // Sequentially pre-warm active question's praise + next question's prompt while current audio plays
+  // (1-at-a-time queue with decoded RAM cache -> 0ms delay on correct tap and next question, zero 429 burst)
+  useEffect(() => {
+    if (muted || !useAiVoice || finished) return;
+    const voiceOpts = { lang: 'id-ID' as const, voice: 'Kore' as const, quality: 'standard' as const };
+    const finishLine = `Hore! Permainan ${game.title} selesai. Hebat sekali!`;
+    const items: Array<{ text: string; options: typeof voiceOpts }> = [];
+
+    if (game.category === 'quiz') {
+      const q = game.questions[stepIdx];
+      const nextQ = game.questions[stepIdx + 1];
+      if (q) items.push({ text: `Benar sekali! ${q.fact}`, options: voiceOpts });
+      items.push({ text: nextQ ? nextQ.prompt : finishLine, options: voiceOpts });
     } else if (game.category === 'counting') {
       const r = game.rounds[stepIdx];
-      if (r) prefetchAiVoice(`Hebat! Jumlahnya tepat ${r.count}.`, voiceOpts);
+      const nextR = game.rounds[stepIdx + 1];
+      if (r) items.push({ text: `Hebat! Jumlahnya tepat ${r.count}.`, options: voiceOpts });
+      items.push({ text: nextR ? nextR.prompt : finishLine, options: voiceOpts });
     } else if (game.category === 'sorting') {
-      const current = game.items.find((it) => !sortDone.includes(it.id));
+      const remaining = game.items.filter((it) => !sortDone.includes(it.id));
+      const current = remaining[0];
+      const nextItem = remaining[1];
       if (current) {
         const groupName = current.group === 'A' ? game.groupA.label : game.groupB.label;
-        prefetchAiVoice(`${current.label} masuk ke kelompok ${groupName}.`, voiceOpts);
+        items.push({
+          text: `${current.label} masuk ke kelompok ${groupName}.`,
+          options: voiceOpts,
+        });
       }
+      items.push({
+        text: nextItem ? `${nextItem.label}, masuk kelompok yang mana?` : finishLine,
+        options: voiceOpts,
+      });
     } else if (game.category === 'pattern') {
       const p = game.puzzles[stepIdx];
-      if (p) prefetchAiVoice(`Tepat sekali! Berikutnya ${p.answer.label}.`, voiceOpts);
+      const nextP = game.puzzles[stepIdx + 1];
+      if (p) items.push({ text: `Tepat sekali! Berikutnya ${p.answer.label}.`, options: voiceOpts });
+      items.push({ text: nextP ? nextP.prompt : finishLine, options: voiceOpts });
+    } else if (game.category === 'action') {
+      const nextSt = game.steps[stepIdx + 1];
+      items.push({
+        text: nextSt
+          ? 'Hebat sekali! Yuk lanjut langkah berikutnya.'
+          : 'Hebat sekali! Semua langkah berhasil!',
+        options: voiceOpts,
+      });
+      items.push({
+        text: nextSt ? `${nextSt.title}. ${nextSt.instruction}` : finishLine,
+        options: voiceOpts,
+      });
+    } else if (game.category === 'memory') {
+      const nextRound = memRound + 1;
+      items.push({
+        text:
+          nextRound < memTotalRounds
+            ? `Ronde ${nextRound + 1}! Yuk temukan pasangan gambar kembar lagi!`
+            : finishLine,
+        options: voiceOpts,
+      });
     }
-  }, [game, stepIdx, sortDone, finished, muted, useAiVoice]);
+
+    if (items.length > 0) {
+      queuePrefetchAiVoices(items);
+    }
+  }, [game, stepIdx, sortDone, memRound, memTotalRounds, finished, muted, useAiVoice]);
 
   useEffect(() => {
     if (game.category !== 'action' || !actionRunning || actionSecLeft <= 0) return;
@@ -209,7 +331,7 @@ export function MiniGameRunner({
       rate: 0.93,
       pitch: 1.04,
       voice: 'Kore',
-      quality: 'expressive',
+      quality: 'standard',
       preferAiVoice: useAiVoice,
       onLoading: () => setVoiceLoading(true),
       onStart: () => setVoiceLoading(false),
@@ -238,7 +360,7 @@ export function MiniGameRunner({
     displayFeedback: string,
     highlightKey: string | null,
     onAdvance: () => void,
-    minVisualMs = 1400
+    minVisualMs = 1200
   ) => {
     clearAdvanceTimer();
     setLocked(true);
@@ -285,7 +407,7 @@ export function MiniGameRunner({
             postVoiceTimerRef.current = null;
             voiceDone = true;
             tryAdvance();
-          }, 240);
+          }, 80);
         },
         onError: () => {
           voiceDone = true;
@@ -321,6 +443,7 @@ export function MiniGameRunner({
   const resetGame = () => {
     clearAdvanceTimer();
     stopSpeech();
+    lastAutoSpokenKeyRef.current = null;
     setVoiceLoading(false);
     setVoiceNotice('');
     setFinished(false);
@@ -335,6 +458,7 @@ export function MiniGameRunner({
     setFlippedIds([]);
     setMatchedIds([]);
     setMemSeed((s) => s + 1);
+    setReplaySeed((s) => s + 1);
     setActionRunning(false);
     setActionSecLeft(game.category === 'action' ? game.steps[0]?.seconds ?? 5 : 0);
   };
@@ -569,7 +693,6 @@ export function MiniGameRunner({
           setFeedbackText('');
           setLocked(false);
           setActionSecLeft(game.steps[next].seconds);
-          speak(game.steps[next].audioSrc, `${game.steps[next].title}. ${game.steps[next].instruction}`);
         },
         1250
       );
@@ -737,14 +860,12 @@ export function MiniGameRunner({
                         }`}
                       >
                         <div className="flex items-center gap-3 min-w-0">
-                          <div className="w-11 h-11 rounded-2xl bg-[#F7F3EB] border border-[#EFE7D8] flex items-center justify-center shrink-0">
-                            <GameElementArt
-                              label={o.label}
-                              color={o.color}
-                              objectKind={o.objectKind}
-                              size={38}
-                            />
-                          </div>
+                          <GameElementArt
+                            label={o.label}
+                            color={o.color}
+                            objectKind={o.objectKind}
+                            size={48}
+                          />
                           <span className="text-[15px] font-bold text-[#264653] leading-snug">{o.label}</span>
                         </div>
                         {isCelebrated ? (
@@ -820,8 +941,8 @@ export function MiniGameRunner({
                         : 'bg-[#FFFDF9] border-[#EAE2D3]'
                     }`}
                   >
-                    <div className="w-16 h-16 rounded-3xl bg-[#F7F3EB] border border-[#EFE7D8] mx-auto flex items-center justify-center">
-                      <GameElementArt label={current.label} color={current.color} size={50} />
+                    <div className="mx-auto flex items-center justify-center">
+                      <GameElementArt label={current.label} color={current.color} size={76} />
                     </div>
                     <div className="text-xl font-bold text-[#264653]">{current.label}</div>
                     <button
@@ -958,7 +1079,7 @@ export function MiniGameRunner({
                             label={card.pair.label}
                             color={card.pair.color}
                             objectKind={card.pair.objectKind}
-                            size={40}
+                            size={54}
                           />
                           <span className="text-[10px] font-bold text-[#264653] text-center px-1 leading-tight">
                             {card.pair.label}
@@ -994,8 +1115,8 @@ export function MiniGameRunner({
                   {game.id === 'ag-082' ? (
                     <PosePohonStepArt stepTitle={st.title} />
                   ) : (
-                    <div className="w-16 h-16 rounded-3xl bg-white border border-[#F3DBC2] mx-auto flex items-center justify-center">
-                      <GameElementArt label={st.title} fallbackLabel={game.title} color="#F4A261" size={48} />
+                    <div className="mx-auto flex items-center justify-center">
+                      <GameElementArt label={st.title} fallbackLabel={game.title} color="#F4A261" size={72} />
                     </div>
                   )}
                   <h3 className="text-lg font-bold text-[#264653]">{st.title}</h3>

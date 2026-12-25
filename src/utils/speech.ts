@@ -1,3 +1,5 @@
+import { getCachedAudioBuffer, putCachedAudioBuffer } from './audioCacheDb';
+
 export function isSpeechSupported(): boolean {
   return typeof window !== 'undefined' && 'speechSynthesis' in window;
 }
@@ -24,8 +26,9 @@ export interface PlayAudioOptions {
 }
 
 const AI_VOICE_PREF_KEY = 'kiddoplay_ai_voice_v1';
-const SERVER_COOLDOWN_MS = 10 * 60 * 1000;
-const WAV_CACHE_MAX = 120;
+const TTS_COOLDOWN_KEY = 'kiddoplay_tts_cooldown_v1';
+const SERVER_COOLDOWN_MS = 60 * 1000;
+const WAV_CACHE_MAX = 240;
 
 let sharedAudioCtx: AudioContext | null = null;
 let currentRequestId = 0;
@@ -33,12 +36,43 @@ let activeAudio: HTMLAudioElement | null = null;
 let activeSources: AudioBufferSourceNode[] = [];
 let activeAbortController: AbortController | null = null;
 let finishTimer: number | null = null;
-let serverCooldownUntil = 0;
+let prefetchTimer: number | null = null;
+let serverCooldownUntil = (() => {
+  if (typeof window === 'undefined') return 0;
+  try {
+    const saved = Number(window.sessionStorage.getItem(TTS_COOLDOWN_KEY) || '0');
+    return Number.isFinite(saved) && saved > Date.now() ? saved : 0;
+  } catch {
+    return 0;
+  }
+})();
+
+function activateServerCooldown(durationMs = SERVER_COOLDOWN_MS): void {
+  serverCooldownUntil = Date.now() + Math.max(15_000, durationMs);
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(TTS_COOLDOWN_KEY, String(serverCooldownUntil));
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
 
 // Caches
+const HAS_LOCAL_MP3_ASSETS = false; // No static MP3 files in /public/audio yet; skip slow SPA 404 probes
+const DECODED_CACHE_MAX = 100;
 const missingAudioFiles = new Set<string>();
 const wavBufferCache = new Map<string, ArrayBuffer>();
+const decodedBufferCache = new Map<string, AudioBuffer>();
 const inFlightAiBuffers = new Map<string, Promise<ArrayBuffer | null>>();
+
+type PrefetchItem = {
+  text: string;
+  options: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'>;
+};
+let prefetchQueue: PrefetchItem[] = [];
+let prefetchRunning = false;
+let liveFetchInFlight = 0;
 
 export function isAiVoiceEnabled(): boolean {
   if (typeof window === 'undefined') return false;
@@ -83,6 +117,22 @@ function ensureAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
+/**
+ * Call synchronously inside a click/tap handler before opening a game so mobile browsers
+ * (iOS Safari / Android Chrome) unlock Web Audio & speechSynthesis for automatic voice-over.
+ */
+export function unlockAudioPlayback(): void {
+  ensureAudioContext();
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    try {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.resume();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function normalizeAudioPath(audioFile: string): string {
   const cleaned = audioFile.trim().replace(/^\/+/, '');
   if (cleaned.startsWith('audio/')) return `/${cleaned}`;
@@ -124,6 +174,10 @@ function clearAudioNodes(): void {
 
 export function stopSpeech(): void {
   currentRequestId += 1;
+  if (prefetchTimer !== null) {
+    window.clearTimeout(prefetchTimer);
+    prefetchTimer = null;
+  }
   if (activeAbortController) {
     activeAbortController.abort();
     activeAbortController = null;
@@ -420,7 +474,7 @@ function buildAiVoiceParams(
 ) {
   const lang = options.lang ?? 'id-ID';
   const voice = options.voice ?? 'Kore';
-  const quality = options.quality ?? 'expressive';
+  const quality = options.quality ?? 'standard';
   const defaultPersonaStyle =
     lang === 'id-ID'
       ? isMalePersona(voice)
@@ -432,47 +486,85 @@ function buildAiVoiceParams(
         ? 'Warm, friendly native English father with a natural deep male voice speaking clearly and kindly to a young child, smiling tone, lively intonation, never flat or robotic.'
         : 'Warm, cheerful native English preschool teacher speaking clearly and kindly to a young child, smiling tone, lively intonation, never flat or robotic.';
 
+  const normalizedText = text.trim().replace(/\s+/g, ' ');
   const effectiveStyle = options.style || defaultPersonaStyle;
-  const cacheKey = `${quality}|${voice}|${lang}|${effectiveStyle}|${text}`;
-  return { lang, voice, quality, effectiveStyle, cacheKey };
+  // Canonical key matching server permanent cache (voice + lang + text)
+  const cacheKey = `v1|${voice}|${lang}|${normalizedText}`;
+  return { lang, voice, quality, effectiveStyle, cacheKey, normalizedText };
 }
 
 function fetchAiWavBuffer(
   text: string,
   options: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  allowCacheOnlyDuringCooldown = true
 ): Promise<ArrayBuffer | null> {
-  const { lang, voice, quality, effectiveStyle, cacheKey } = buildAiVoiceParams(text, options);
-  const cached = wavBufferCache.get(cacheKey);
-  if (cached) return Promise.resolve(cached);
+  const { lang, voice, quality, effectiveStyle, cacheKey, normalizedText } = buildAiVoiceParams(
+    text,
+    options
+  );
+  const cachedRam = wavBufferCache.get(cacheKey);
+  if (cachedRam) return Promise.resolve(cachedRam);
 
   const existing = inFlightAiBuffers.get(cacheKey);
   if (existing) return existing;
 
-  if (Date.now() < serverCooldownUntil) {
+  const inCooldown = Date.now() < serverCooldownUntil;
+  if (inCooldown && !allowCacheOnlyDuringCooldown) {
     return Promise.resolve(null);
   }
 
   const promise = (async (): Promise<ArrayBuffer | null> => {
     try {
+      // Layer 2: Permanent browser IndexedDB cache (survives reload, works offline & during cooldown)
+      const cachedDb = await getCachedAudioBuffer(cacheKey);
+      if (cachedDb) {
+        setBounded(wavBufferCache, WAV_CACHE_MAX, cacheKey, cachedDb);
+        return cachedDb;
+      }
+
+      if (signal?.aborted) return null;
+
+      // Layer 3: Server permanent cache (Disk + Supabase) -> Gemini TTS (unless cacheOnly during cooldown)
       const resp = await fetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, lang, style: effectiveStyle, voice, quality }),
+        body: JSON.stringify({
+          text: normalizedText,
+          lang,
+          style: effectiveStyle,
+          voice,
+          quality,
+          cacheOnly: inCooldown,
+        }),
         signal,
       });
 
       if (resp.status === 429) {
-        serverCooldownUntil = Date.now() + SERVER_COOLDOWN_MS;
+        activateServerCooldown();
         return null;
       }
       if (!resp.ok) return null;
 
-      const data = (await resp.json()) as { audioBase64?: string };
-      if (!data.audioBase64) return null;
+      const data = (await resp.json()) as {
+        audioBase64?: string;
+        fallback?: string;
+        code?: string;
+        retryAfterMs?: number;
+      };
+      if (data.code === 'CACHE_MISS_COOLDOWN') {
+        return null;
+      }
+      if (data.code === 'RATE_LIMIT' || data.code === 'NO_API_KEY' || data.code === 'INVALID_API_KEY') {
+        activateServerCooldown(data.retryAfterMs ?? SERVER_COOLDOWN_MS);
+        return null;
+      }
+      if (data.fallback === 'device' || !data.audioBase64) return null;
 
       const buffer = base64ToArrayBuffer(data.audioBase64);
       setBounded(wavBufferCache, WAV_CACHE_MAX, cacheKey, buffer);
+      // Persist permanently on this device so future replays use 0 quota and stay human VO forever
+      void putCachedAudioBuffer(cacheKey, buffer);
       return buffer;
     } catch {
       return null;
@@ -485,52 +577,157 @@ function fetchAiWavBuffer(
   return promise;
 }
 
+async function decodeAndStore(
+  cacheKey: string,
+  rawBuffer: ArrayBuffer,
+  ctx: AudioContext | null
+): Promise<AudioBuffer | null> {
+  const already = decodedBufferCache.get(cacheKey);
+  if (already) return already;
+  if (!ctx) return null;
+  try {
+    const decoded = await ctx.decodeAudioData(rawBuffer.slice(0));
+    setBounded(decodedBufferCache, DECODED_CACHE_MAX, cacheKey, decoded);
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function schedulePrefetchDrain(delayMs = 80): void {
+  if (prefetchRunning || prefetchQueue.length === 0) return;
+  if (liveFetchInFlight > 0) return;
+  if (prefetchTimer !== null) {
+    window.clearTimeout(prefetchTimer);
+  }
+  prefetchTimer = window.setTimeout(() => {
+    prefetchTimer = null;
+    void drainPrefetchQueue();
+  }, delayMs);
+}
+
+async function drainPrefetchQueue(): Promise<void> {
+  if (prefetchRunning) return;
+  if (!isAiVoiceEnabled()) {
+    prefetchQueue = [];
+    return;
+  }
+  prefetchRunning = true;
+  try {
+    while (prefetchQueue.length > 0) {
+      if (liveFetchInFlight > 0) {
+        // Yield immediately to live playback; live playback completion will resume us
+        return;
+      }
+      const next = prefetchQueue.shift();
+      if (!next) break;
+      const clean = next.text.trim();
+      if (!clean) continue;
+
+      const { cacheKey } = buildAiVoiceParams(clean, next.options);
+      if (decodedBufferCache.has(cacheKey)) continue;
+
+      const ctx = ensureAudioContext();
+
+      // 1. If already in RAM or IndexedDB, pre-decode immediately (0 network calls, 0 quota)
+      const ram = wavBufferCache.get(cacheKey);
+      if (ram) {
+        await decodeAndStore(cacheKey, ram, ctx);
+        continue;
+      }
+      const fromDb = await getCachedAudioBuffer(cacheKey);
+      if (fromDb) {
+        setBounded(wavBufferCache, WAV_CACHE_MAX, cacheKey, fromDb);
+        await decodeAndStore(cacheKey, fromDb, ctx);
+        continue;
+      }
+
+      if (liveFetchInFlight > 0) {
+        // Put back at front so we resume right after live playback finishes fetching
+        prefetchQueue.unshift(next);
+        return;
+      }
+
+      // 2. Fetch sequentially (1 at a time) from server permanent cache / Gemini TTS
+      const inCooldown = Date.now() < serverCooldownUntil;
+      const buf = await fetchAiWavBuffer(clean, next.options, undefined, inCooldown);
+      if (buf) {
+        await decodeAndStore(cacheKey, buf, ctx);
+      }
+
+      // Small polite spacing between uncached network calls so we never burst RPM limits
+      if (prefetchQueue.length > 0 && liveFetchInFlight === 0) {
+        await new Promise((r) => window.setTimeout(r, 220));
+      }
+    }
+  } finally {
+    prefetchRunning = false;
+  }
+}
+
 /**
- * Quietly pre-warms the AI TTS buffer in memory while a child is viewing a question,
- * so the praise voice-over starts instantaneously upon tapping the right answer.
+ * Queues upcoming voice-over clips (e.g., current praise + next question) for strict
+ * 1-at-a-time sequential pre-warming & pre-decoding in RAM so playback starts at 0ms.
+ */
+export function queuePrefetchAiVoices(
+  items: Array<{
+    text: string;
+    options?: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'>;
+  }>
+): void {
+  if (!isAiVoiceEnabled()) return;
+  const normalized: PrefetchItem[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const clean = (item.text || '').trim();
+    if (!clean) continue;
+    const opts = item.options ?? {};
+    const { cacheKey } = buildAiVoiceParams(clean, opts);
+    if (seen.has(cacheKey) || decodedBufferCache.has(cacheKey)) continue;
+    seen.add(cacheKey);
+    normalized.push({ text: clean, options: opts });
+  }
+  prefetchQueue = normalized;
+  if (prefetchQueue.length > 0 && liveFetchInFlight === 0) {
+    schedulePrefetchDrain(100);
+  }
+}
+
+/**
+ * Backwards-compatible single-item pre-warm helper.
  */
 export function prefetchAiVoice(
   text: string,
   options: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'> = {}
 ): void {
-  const clean = text.trim();
-  if (!clean) return;
-  if (!isAiVoiceEnabled() || Date.now() < serverCooldownUntil) return;
-  const { cacheKey } = buildAiVoiceParams(clean, options);
-  if (wavBufferCache.has(cacheKey) || inFlightAiBuffers.has(cacheKey)) return;
-  void fetchAiWavBuffer(clean, options);
+  queuePrefetchAiVoices([{ text, options }]);
 }
 
-async function playWithAiVoice(
+/**
+ * Immediately starts warming & pre-decoding a clip (e.g. on pointerdown of a game card)
+ * to shave 100–250ms off the opening voice-over when entering a game.
+ */
+export function warmVoiceImmediate(
   text: string,
+  options: Pick<PlayAudioOptions, 'lang' | 'voice' | 'style' | 'quality'> = {}
+): void {
+  const clean = text.trim();
+  if (!clean || !isAiVoiceEnabled()) return;
+  const { cacheKey } = buildAiVoiceParams(clean, options);
+  if (decodedBufferCache.has(cacheKey)) return;
+  const ctx = ensureAudioContext();
+  void fetchAiWavBuffer(clean, options, undefined, true).then((buf) => {
+    if (buf) void decodeAndStore(cacheKey, buf, ctx);
+  });
+}
+
+function startDecodedBufferNow(
+  decoded: AudioBuffer,
   reqId: number,
   options: PlayAudioOptions,
   ctx: AudioContext
-): Promise<boolean> {
-  if (Date.now() < serverCooldownUntil) return false;
-
-  const { onLoading, onStart, onEnd, onModeUsed } = options;
-  const { cacheKey } = buildAiVoiceParams(text, options);
-  let rawBuffer: ArrayBuffer | null | undefined = wavBufferCache.get(cacheKey);
-
-  if (!rawBuffer) {
-    onLoading?.();
-    const controller = new AbortController();
-    activeAbortController = controller;
-    // Only attach abort signal when starting a brand-new fetch (never abort a shared prefetch)
-    const alreadyInFlight = inFlightAiBuffers.has(cacheKey);
-    rawBuffer = await fetchAiWavBuffer(text, options, alreadyInFlight ? undefined : controller.signal);
-    if (!rawBuffer) return false;
-  }
-
-  if (reqId !== currentRequestId) return true;
-  if (ctx.state === 'suspended') {
-    await ctx.resume().catch(() => {});
-  }
-
-  const decoded = await ctx.decodeAudioData(rawBuffer.slice(0));
-  if (reqId !== currentRequestId) return true;
-
+): void {
+  if (reqId !== currentRequestId) return;
   const source = ctx.createBufferSource();
   source.buffer = decoded;
   source.connect(ctx.destination);
@@ -539,23 +736,90 @@ async function playWithAiVoice(
   source.onended = () => {
     if (reqId === currentRequestId) {
       clearAudioNodes();
-      onEnd?.();
+      options.onEnd?.();
     }
   };
 
-  onModeUsed?.('ai');
-  onStart?.();
+  options.onModeUsed?.('ai');
+  options.onStart?.();
   source.start(0);
+  // Active voice is now playing — immediately let the sequential queue warm praise + next question
+  schedulePrefetchDrain(60);
+}
+
+async function playWithAiVoice(
+  text: string,
+  reqId: number,
+  options: PlayAudioOptions,
+  ctx: AudioContext
+): Promise<boolean> {
+  const { onLoading } = options;
+  const { cacheKey } = buildAiVoiceParams(text, options);
+
+  // Fast path 0ms: already pre-decoded in RAM!
+  const preDecoded = decodedBufferCache.get(cacheKey);
+  if (preDecoded) {
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => {});
+    }
+    if (reqId !== currentRequestId) return true;
+    startDecodedBufferNow(preDecoded, reqId, options, ctx);
+    return true;
+  }
+
+  let rawBuffer: ArrayBuffer | null | undefined = wavBufferCache.get(cacheKey);
+
+  if (!rawBuffer) {
+    // Check permanent IndexedDB cache first before showing any loading state
+    const cachedDb = await getCachedAudioBuffer(cacheKey);
+    if (reqId !== currentRequestId) return true;
+    if (cachedDb) {
+      setBounded(wavBufferCache, WAV_CACHE_MAX, cacheKey, cachedDb);
+      rawBuffer = cachedDb;
+    }
+  }
+
+  if (!rawBuffer) {
+    onLoading?.();
+    const controller = new AbortController();
+    activeAbortController = controller;
+    const alreadyInFlight = inFlightAiBuffers.has(cacheKey);
+    liveFetchInFlight += 1;
+    try {
+      rawBuffer = await fetchAiWavBuffer(
+        text,
+        options,
+        alreadyInFlight ? undefined : controller.signal,
+        true
+      );
+    } finally {
+      liveFetchInFlight = Math.max(0, liveFetchInFlight - 1);
+      if (liveFetchInFlight === 0) {
+        schedulePrefetchDrain(80);
+      }
+    }
+    if (!rawBuffer) return false;
+  }
+
+  if (reqId !== currentRequestId) return true;
+  if (ctx.state === 'suspended') {
+    await ctx.resume().catch(() => {});
+  }
+
+  const decoded = await decodeAndStore(cacheKey, rawBuffer, ctx);
+  if (!decoded) return false;
+  if (reqId !== currentRequestId) return true;
+
+  startDecodedBufferNow(decoded, reqId, options, ctx);
   return true;
 }
 
 /**
- * Smart 3-layer audio helper:
- * 1. Local MP3 from `/audio/${audioFile}` (zero quota, instant if uploaded).
- * 2. Optional expressive Gemini TTS (`gemini-3.8-flash-tts`) with authentic bilingual
- *    ID/EN pronunciation (when AI Voice toggle is ON and quota available).
- * 3. Upgraded bilingual `window.speechSynthesis` fallback that automatically switches
- *    between `id-ID` and `en-US` voices for accurate English pronunciation.
+ * Smart multi-layer audio helper:
+ * 1. Local MP3 from `/audio/${audioFile}` (only when static MP3s or explicit URLs exist).
+ * 2. Permanent Human VO Cache (Decoded RAM -> Raw RAM -> IndexedDB -> Server Disk & Supabase)
+ *    backed by Gemini TTS so every clip plays at 0ms once warmed and stays human VO forever.
+ * 3. Bilingual `window.speechSynthesis` fallback only when a brand-new uncached clip hits quota limit.
  */
 export function playAudio(
   audioFile: string,
@@ -568,11 +832,26 @@ export function playAudio(
   const useAi = options.preferAiVoice ?? isAiVoiceEnabled();
   const ctx = ensureAudioContext();
   const trimmedFile = (audioFile || '').trim();
-  const audioPath = trimmedFile ? normalizeAudioPath(trimmedFile) : '';
+  const isExternalUrl = /^(https?:|blob:|data:)/i.test(trimmedFile);
+  const audioPath = trimmedFile
+    ? isExternalUrl
+      ? trimmedFile
+      : HAS_LOCAL_MP3_ASSETS
+        ? normalizeAudioPath(trimmedFile)
+        : ''
+    : '';
 
   const runAfterLocal = () => {
     if (reqId !== currentRequestId) return;
-    if (useAi && ctx && Date.now() >= serverCooldownUntil) {
+    if (useAi && ctx) {
+      // Synchronous 0ms fast-path when audio is already pre-decoded and AudioContext is running
+      const { cacheKey } = buildAiVoiceParams(fallbackText, options);
+      const instantBuffer = decodedBufferCache.get(cacheKey);
+      if (instantBuffer && ctx.state === 'running') {
+        startDecodedBufferNow(instantBuffer, reqId, options, ctx);
+        return;
+      }
+
       playWithAiVoice(fallbackText, reqId, options, ctx)
         .then((ok) => {
           if (!ok && reqId === currentRequestId) {
@@ -595,7 +874,7 @@ export function playAudio(
     speakWithBilingualBrowserVoice(fallbackText, reqId, options);
   };
 
-  // Layer 1: Local MP3 (skip network if already known missing)
+  // Layer 1: Local MP3 (skip network if no static MP3 assets exist or already known missing)
   if (!audioPath || missingAudioFiles.has(audioPath) || typeof Audio === 'undefined') {
     runAfterLocal();
     return;

@@ -14,6 +14,7 @@ import {
   WordTopicId,
 } from '../../data/phonicsWords';
 import { isSpeechSupported, playAudio, stopSpeech } from '../../utils/speech';
+import { IllustratedIconTile, matchIllustratedIcon } from './IllustratedIconTile';
 import { CountableObjects, PhonicsObjectArt } from './PhonicsObjectArt';
 
 export function PhonicsStudio() {
@@ -29,6 +30,10 @@ export function PhonicsStudio() {
   const [wordQuery, setWordQuery] = useState('');
 
   useEffect(() => {
+    playAudio('', 'Yuk ketuk kartu untuk mendengar suaranya!', {
+      lang: 'id-ID',
+      rate: 0.94,
+    });
     return () => stopSpeech();
   }, []);
 
@@ -270,6 +275,10 @@ export function PhonicsStudio() {
             const isLoading = loadingId === item.id;
             const animalItem = activeCat === 'animals' ? (item as AnimalPhonicsItem) : null;
             const wordItem = activeCat === 'words' ? (item as WordPhonicsItem) : null;
+            const matchedTile =
+              activeCat === 'animals' || activeCat === 'words'
+                ? matchIllustratedIcon(item.labelId) ?? matchIllustratedIcon(item.labelEn)
+                : null;
 
             return (
               <button
@@ -292,7 +301,7 @@ export function PhonicsStudio() {
                         className="w-8 h-8 rounded-full border border-[#264653]/15 shrink-0"
                         style={{ backgroundColor: item.swatchHex }}
                       />
-                      <PhonicsObjectArt kind={item.objectKind} size={32} />
+                      <PhonicsObjectArt kind={item.objectKind} size={42} />
                     </div>
                   ) : activeCat === 'numbers' ? (
                     <span
@@ -301,10 +310,15 @@ export function PhonicsStudio() {
                     >
                       {item.symbol}
                     </span>
+                  ) : animalItem && matchedTile ? (
+                    <IllustratedIconTile id={matchedTile} size={52} />
                   ) : wordItem ? (
-                    <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-[#264653] border border-[#264653]/10">
-                      {wordItem.hint}
-                    </span>
+                    <div className="flex items-center gap-2">
+                      {matchedTile && <IllustratedIconTile id={matchedTile} size={46} />}
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/80 text-[#264653] border border-[#264653]/10">
+                        {wordItem.hint}
+                      </span>
+                    </div>
                   ) : (
                     <span
                       className={`${

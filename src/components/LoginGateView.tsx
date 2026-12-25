@@ -1,11 +1,11 @@
 import { useState, FormEvent } from 'react';
 import {
   Clock3,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   Lock,
-  MessageCircle,
   Package,
   Phone,
   ShoppingBag,
@@ -18,7 +18,6 @@ import {
   formatWhatsappLocal,
   getCurriculumStyle,
   PRICE_TEXT,
-  WHATSAPP_ORDER_PLACEHOLDER,
 } from '../utils/storage';
 
 interface LoginGateViewProps {
@@ -229,20 +228,25 @@ export function LoginGateView({
               pembayaran berhasil, PIN Akses 6 digit dikirimkan ke WhatsApp Anda.
             </p>
             <div className="space-y-2 text-xs">
-              <div className="flex items-start gap-2 bg-white/80 rounded-xl p-2.5 border border-[#F3DCBF]">
-                <ShoppingBag className="w-4 h-4 text-[#C87A2B] shrink-0 mt-0.5" />
-                <div className="min-w-0">
-                  <div className="font-bold text-[#264653]">Checkout Lynk.id / Mayar</div>
-                  <div className="text-[#526E79] break-all">{CHECKOUT_PLACEHOLDER_URL}</div>
+              <a
+                href={CHECKOUT_PLACEHOLDER_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-start justify-between gap-2 bg-white hover:bg-[#FFFDF9] rounded-xl p-3 border border-[#F3DCBF] hover:border-[#C87A2B] transition-colors cursor-pointer group"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <ShoppingBag className="w-4 h-4 text-[#C87A2B] shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-bold text-[#264653] group-hover:text-[#B25E21] transition-colors">
+                      Checkout Sekarang
+                    </div>
+                    <div className="text-[#1E756B] underline decoration-[#1E756B]/40 break-all mt-0.5">
+                      {CHECKOUT_PLACEHOLDER_URL}
+                    </div>
+                  </div>
                 </div>
-              </div>
-              <div className="flex items-start gap-2 bg-white/80 rounded-xl p-2.5 border border-[#F3DCBF]">
-                <MessageCircle className="w-4 h-4 text-[#2A9D8F] shrink-0 mt-0.5" />
-                <div className="min-w-0">
-                  <div className="font-bold text-[#264653]">Pesan via WhatsApp Admin</div>
-                  <div className="text-[#526E79] break-all">{WHATSAPP_ORDER_PLACEHOLDER.split('?')[0]}</div>
-                </div>
-              </div>
+                <ExternalLink className="w-4 h-4 text-[#C87A2B] shrink-0 mt-0.5" />
+              </a>
             </div>
           </div>
         )}

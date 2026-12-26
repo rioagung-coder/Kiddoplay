@@ -9,10 +9,12 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  BookOpen,
   Check,
   CheckCircle2,
   Copy,
   Crown,
+  Download,
   ExternalLink,
   KeyRound,
   LogOut,
@@ -27,6 +29,7 @@ import { ArenaTimeLimit, CurriculumType, UserProfile } from '../types';
 import { ACTIVITIES, APP_IMAGES, CURRICULUM_LIST } from '../data/activities';
 import { getMilestonesByAge } from '../data/milestones';
 import {
+  BONUS_EBOOK_URL,
   CHECKOUT_PLACEHOLDER_URL,
   DEMO_ACCESS_CODE,
   formatDurationIndo,
@@ -342,6 +345,35 @@ export function JournalTab({
           </>
         )}
       </button>
+
+      {/* Bonus Ebook Download */}
+      <section
+        aria-label="Bonus Ebook"
+        className="rounded-3xl bg-gradient-to-br from-[#FFFBF2] to-[#FEF1E4] border border-[#F0D2B2] p-5 space-y-3.5"
+      >
+        <div className="flex items-start gap-3">
+          <div className="w-11 h-11 rounded-2xl bg-[#F4A261] text-[#264653] flex items-center justify-center shrink-0">
+            <BookOpen className="w-5 h-5" strokeWidth={2.3} />
+          </div>
+          <div>
+            <h2 className="text-base font-bold text-[#264653]">Bonus Ebook Eksklusif</h2>
+            <p className="text-xs text-[#6B543E] leading-relaxed mt-0.5">
+              Unduh koleksi bonus ebook panduan bermain & tumbuh kembang anak dari Google Drive.
+            </p>
+          </div>
+        </div>
+
+        <a
+          href={BONUS_EBOOK_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="w-full h-12 rounded-2xl bg-[#2A9D8F] hover:bg-[#218075] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm shadow-[#2A9D8F]/20 transition-all active:scale-[0.99]"
+        >
+          <Download className="w-4 h-4" strokeWidth={2.4} />
+          <span>Download Bonus Ebook</span>
+          <ExternalLink className="w-3.5 h-3.5 opacity-85" />
+        </a>
+      </section>
 
       {/* Unlock Akses Penuh Module (Rp 99.000) */}
       {isPremium ? (

@@ -2,13 +2,14 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { Firestore } from '@google-cloud/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export type BuyerSource = 'meta_ads' | 'instagram_organic' | 'manual' | 'webhook';
 export type BuyerStatus = 'active' | 'blocked';
-export type StorageMode = 'supabase' | 'local_file';
+export type StorageMode = 'firestore' | 'supabase' | 'local_file';
 
 export interface BuyerRecord {
   whatsapp: string;
@@ -56,6 +57,7 @@ interface RegistryFileData {
 
 const DEFAULT_REGISTRY_PATH = path.resolve(__dirname, '..', 'data', 'access-registry.json');
 const DEFAULT_SUPABASE_TABLE = 'kiddoplay_buyers';
+const DEFAULT_FIRESTORE_COLLECTION = 'kiddoplay_buyers';
 const DEFAULT_ADMIN_DEMO_WA = '6281225562268';
 const DEFAULT_DEMO_PINS = ['202601', '123456'];
 const DEFAULT_UNIVERSAL_PIN = '112233';
@@ -66,6 +68,80 @@ export const ALLOWED_SOURCES = new Set<BuyerSource>([
   'manual',
   'webhook',
 ]);
+
+// ============================================================
+// Google Cloud Firestore Configuration (uses Cloud Run ADC)
+// ============================================================
+
+let cachedFirestore: Firestore | null = null;
+let cachedFirestoreKey = '';
+
+function getFirestoreConfig(): {
+  projectId?: string;
+  databaseId: string;
+  collection: string;
+} | null {
+  const databaseId = process.env.FIRESTORE_DATABASE_ID?.trim() || '';
+  const enabledFlag = process.env.FIRESTORE_ENABLED?.trim().toLowerCase() === 'true';
+  if (!databaseId && !enabledFlag) {
+    return null;
+  }
+  const projectId =
+    process.env.FIREBASE_PROJECT_ID?.trim() ||
+    process.env.GOOGLE_CLOUD_PROJECT?.trim() ||
+    process.env.GCLOUD_PROJECT?.trim() ||
+    undefined;
+  const rawCollection =
+    process.env.FIRESTORE_BUYERS_COLLECTION?.trim() || DEFAULT_FIRESTORE_COLLECTION;
+  const collection = /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(rawCollection)
+    ? rawCollection
+    : DEFAULT_FIRESTORE_COLLECTION;
+  return {
+    projectId,
+    databaseId: databaseId || '(default)',
+    collection,
+  };
+}
+
+function getFirestoreClient(): { db: Firestore; collection: string } | null {
+  const cfg = getFirestoreConfig();
+  if (!cfg) return null;
+  const cacheKey = `${cfg.projectId || ''}:${cfg.databaseId}`;
+  if (!cachedFirestore || cachedFirestoreKey !== cacheKey) {
+    cachedFirestore = new Firestore({
+      ...(cfg.projectId ? { projectId: cfg.projectId } : {}),
+      databaseId: cfg.databaseId,
+      ignoreUndefinedProperties: true,
+    });
+    cachedFirestoreKey = cacheKey;
+  }
+  return { db: cachedFirestore, collection: cfg.collection };
+}
+
+function mapFirestoreDocToBuyer(id: string, raw: Record<string, unknown>): BuyerRecord {
+  return {
+    whatsapp: typeof raw.whatsapp === 'string' && raw.whatsapp ? raw.whatsapp : id,
+    name: typeof raw.name === 'string' ? raw.name : '',
+    source: sanitizeSource(raw.source, 'manual'),
+    status: raw.status === 'blocked' ? 'blocked' : 'active',
+    pinSalt: String(raw.pinSalt ?? raw.pin_salt ?? ''),
+    pinHash: String(raw.pinHash ?? raw.pin_hash ?? ''),
+    note: typeof raw.note === 'string' ? raw.note : '',
+    isPinCustomChanged: Boolean(raw.isPinCustomChanged ?? raw.is_pin_custom_changed),
+    createdAt: String(raw.createdAt ?? raw.created_at ?? new Date().toISOString()),
+    updatedAt: String(raw.updatedAt ?? raw.updated_at ?? new Date().toISOString()),
+    lastLoginAt:
+      typeof (raw.lastLoginAt ?? raw.last_login_at) === 'string'
+        ? String(raw.lastLoginAt ?? raw.last_login_at)
+        : null,
+    loginCount:
+      typeof raw.loginCount === 'number'
+        ? raw.loginCount
+        : typeof raw.login_count === 'number'
+          ? raw.login_count
+          : 0,
+  };
+}
 
 // ============================================================
 // Supabase Configuration (server-only, zero extra dependencies)
@@ -90,6 +166,15 @@ function getSupabaseConfig(): {
 }
 
 export function getStorageInfo(): StorageInfo {
+  const fsCfg = getFirestoreConfig();
+  if (fsCfg) {
+    return {
+      mode: 'firestore',
+      persistent: true,
+      label: `Google Cloud Firestore (${fsCfg.databaseId})`,
+      table: fsCfg.collection,
+    };
+  }
   const supa = getSupabaseConfig();
   if (supa) {
     return {
@@ -247,6 +332,13 @@ function writeLocalRegistry(data: RegistryFileData): void {
 
 // Unified storage primitives
 async function getBuyerByWa(whatsapp: string): Promise<BuyerRecord | null> {
+  const fsClient = getFirestoreClient();
+  if (fsClient) {
+    const snap = await fsClient.db.collection(fsClient.collection).doc(whatsapp).get();
+    if (!snap.exists) return null;
+    const data = snap.data();
+    return data ? mapFirestoreDocToBuyer(snap.id, data as Record<string, unknown>) : null;
+  }
   if (getSupabaseConfig()) {
     const rows = await supabaseFetch<SupabaseBuyerRow[]>(
       `?whatsapp=eq.${encodeURIComponent(whatsapp)}&select=*&limit=1`
@@ -258,6 +350,13 @@ async function getBuyerByWa(whatsapp: string): Promise<BuyerRecord | null> {
 }
 
 async function getAllBuyers(): Promise<BuyerRecord[]> {
+  const fsClient = getFirestoreClient();
+  if (fsClient) {
+    const snapshot = await fsClient.db.collection(fsClient.collection).get();
+    return snapshot.docs
+      .map((doc) => mapFirestoreDocToBuyer(doc.id, doc.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
   if (getSupabaseConfig()) {
     const rows = await supabaseFetch<SupabaseBuyerRow[]>(
       '?select=*&order=created_at.desc'
@@ -269,6 +368,32 @@ async function getAllBuyers(): Promise<BuyerRecord[]> {
 }
 
 async function insertBuyerRecord(record: BuyerRecord): Promise<{ ok: boolean; duplicate?: boolean }> {
+  const fsClient = getFirestoreClient();
+  if (fsClient) {
+    try {
+      await fsClient.db.collection(fsClient.collection).doc(record.whatsapp).create({
+        whatsapp: record.whatsapp,
+        name: record.name,
+        source: record.source,
+        status: record.status,
+        pinSalt: record.pinSalt,
+        pinHash: record.pinHash,
+        note: record.note,
+        isPinCustomChanged: record.isPinCustomChanged,
+        createdAt: record.createdAt,
+        updatedAt: record.updatedAt,
+        lastLoginAt: record.lastLoginAt,
+        loginCount: record.loginCount,
+      });
+      return { ok: true };
+    } catch (err) {
+      const code = (err as { code?: number | string })?.code;
+      if (code === 6 || code === '6' || code === 'ALREADY_EXISTS') {
+        return { ok: false, duplicate: true };
+      }
+      throw err;
+    }
+  }
   if (getSupabaseConfig()) {
     try {
       await supabaseFetch<SupabaseBuyerRow[]>('', {
@@ -297,6 +422,16 @@ async function patchBuyerRecord(
   whatsapp: string,
   patch: Partial<BuyerRecord>
 ): Promise<BuyerRecord | null> {
+  const fsClient = getFirestoreClient();
+  if (fsClient) {
+    const docRef = fsClient.db.collection(fsClient.collection).doc(whatsapp);
+    const snap = await docRef.get();
+    if (!snap.exists) return null;
+    const existing = mapFirestoreDocToBuyer(snap.id, (snap.data() || {}) as Record<string, unknown>);
+    const updated: BuyerRecord = { ...existing, ...patch };
+    await docRef.set(updated, { merge: true });
+    return updated;
+  }
   if (getSupabaseConfig()) {
     const body: Record<string, unknown> = {};
     if (patch.name !== undefined) body.name = patch.name;
@@ -331,6 +466,14 @@ async function patchBuyerRecord(
 }
 
 async function removeBuyerRecord(whatsapp: string): Promise<boolean> {
+  const fsClient = getFirestoreClient();
+  if (fsClient) {
+    const docRef = fsClient.db.collection(fsClient.collection).doc(whatsapp);
+    const snap = await docRef.get();
+    if (!snap.exists) return false;
+    await docRef.delete();
+    return true;
+  }
   if (getSupabaseConfig()) {
     const rows = await supabaseFetch<SupabaseBuyerRow[]>(
       `?whatsapp=eq.${encodeURIComponent(whatsapp)}&select=whatsapp`,

@@ -47,7 +47,7 @@ interface BuyersStats {
 }
 
 interface StorageInfo {
-  mode: 'supabase' | 'local_file';
+  mode: 'firestore' | 'supabase' | 'local_file';
   persistent: boolean;
   label: string;
   table?: string;

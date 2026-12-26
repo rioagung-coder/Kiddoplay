@@ -1392,7 +1392,7 @@ async function startServer() {
     console.log(`Kiddo Play server listening on http://localhost:${PORT} [storage=${storage.mode}]`);
     if (isProd && !storage.persistent) {
       console.warn(
-        'WARNING: SUPABASE_URL / SUPABASE_SECRET_KEY not set in production. Using ephemeral local JSON file!'
+        'WARNING: FIRESTORE_DATABASE_ID or SUPABASE_URL/SUPABASE_SECRET_KEY not set in production. Using ephemeral local JSON file!'
       );
     }
   });
